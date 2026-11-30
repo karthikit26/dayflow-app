@@ -121,10 +121,19 @@ async function ensureRequiredTabs(
   }
 }
 
+export function sanitizeSheetCell(val: unknown): string | number | boolean {
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  const s = val === undefined || val === null ? '' : String(val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
 function buildSheetRows(
   store: StoreData
 ): Array<{ range: string; values: unknown[][] }> {
-  return [
+  const rawRows: Array<{ range: string; values: unknown[][] }> = [
     {
       range: 'Users!A1',
       values: [
@@ -472,6 +481,10 @@ function buildSheetRows(
       ],
     },
   ];
+  return rawRows.map((tab) => ({
+    range: tab.range,
+    values: tab.values.map((row) => row.map(sanitizeSheetCell)),
+  }));
 }
 
 export async function syncStoreToGoogleSheet(
@@ -493,7 +506,7 @@ export async function syncStoreToGoogleSheet(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        ranges: WORKSHEET_NAMES.map((name) => `${name}!A1:Z5000`),
+        ranges: WORKSHEET_NAMES.map((name) => `${name}!A:ZZ`),
       }),
     }
   );
@@ -516,7 +529,7 @@ export async function syncStoreToGoogleSheet(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data,
       }),
     }

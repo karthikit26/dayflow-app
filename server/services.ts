@@ -16,6 +16,7 @@ import {
   getManageableProjectIds,
   getProjectPermissionContext,
 } from './authz';
+import { nextEntityId } from './store';
 
 export class ServiceError extends Error {
   status: number;
@@ -117,7 +118,12 @@ export function snapshotProjectConfigVersion(
   const latest = getLatestProjectConfigRecord(draft, projectId);
   const nextVersion = latest ? latest.version + 1 : 1;
   const record: ProjectConfigurationVersion = {
-    configId: `PCFG-${String(draft.projectConfigurationVersions.length + 1).padStart(4, '0')}`,
+    configId: nextEntityId(
+      draft,
+      'proj_config',
+      'PCFG',
+      draft.projectConfigurationVersions.map((c) => c.configId)
+    ),
     projectId,
     version: nextVersion,
     configurationData: {
@@ -137,10 +143,20 @@ export function snapshotProjectConfigVersion(
 export function getEntryConfigForValidation(
   store: StoreData,
   projectId: string,
-  configVersion: number
+  configVersion: number,
+  configScope?: 'global' | 'project',
+  fieldValues?: Record<string, unknown>
 ): { fields: WorkFieldDefinition[]; options: WorkFieldOption[] } {
   const project = store.projects.find((p) => p.projectId === projectId);
-  if (project?.useProjectConfig) {
+  const hasProjectCustomKeys =
+    fieldValues !== undefined &&
+    Object.keys(fieldValues).some((k) => k.startsWith('pfld_'));
+
+  if (
+    configScope === 'project' ||
+    hasProjectCustomKeys ||
+    (configScope === undefined && project?.useProjectConfig)
+  ) {
     const pv = store.projectConfigurationVersions.find(
       (v) => v.projectId === projectId && v.version === configVersion
     );

@@ -3,6 +3,7 @@ import {
   BarChart3,
   Briefcase,
   ClipboardList,
+  Command,
   Eye,
   FolderKanban,
   History,
@@ -18,19 +19,20 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   ApiError,
+  fetchAuthStatus,
   fetchBootstrap,
+  loginWithEmail,
+  logoutSession,
+  setupWorkspace,
+  type AuthStatusPayload,
   type BootstrapPayload,
 } from './lib/api';
-import {
-  formatGoogleAuthError,
-  initAuthListener,
-  logoutWorkspace,
-  signInWithGoogleWorkspace,
-} from './lib/firebase';
+import { logoutWorkspace } from './lib/firebase';
 import { SignInView } from './components/SignInView';
+import { CommandPalette } from './components/CommandPalette';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   MemberProfileScreen,
   MyHistoryScreen,
@@ -104,9 +106,13 @@ const MEMBER_NAV: Array<{
   { id: 'profile', label: 'Profile', icon: UserIcon },
 ];
 
-export default function App() {
+function DayFlowApp() {
   const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusPayload>({
+    needsSetup: false,
+    companyName: 'DayFlow',
+    authMode: 'email_only',
+  });
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -120,6 +126,8 @@ export default function App() {
   const [configProjectScope, setConfigProjectScope] = useState<string>('');
   const [selectedWorkDate, setSelectedWorkDate] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [quickAddNonce, setQuickAddNonce] = useState(0);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -138,7 +146,16 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const loadBootstrap = useCallback(async () => {
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const st = await fetchAuthStatus();
+      setAuthStatus(st);
+    } catch {
+      // Keep previous auth status on transient error
+    }
+  }, []);
+
+  const loadBootstrap = useCallback(async (silentOn401 = false) => {
     setLoadingData(true);
     try {
       const payload = await fetchBootstrap();
@@ -148,54 +165,98 @@ export default function App() {
       setActiveProjectId((prev) =>
         prev && payload.projects.some((p) => p.projectId === prev) ? prev : ''
       );
+      return true;
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setAuthError(err.message);
         setBootstrap(null);
-        await logoutWorkspace();
+        setAuthError(silentOn401 ? null : err.message);
       } else {
         setAuthError(
           err instanceof Error ? err.message : 'Unable to reach DayFlow server.'
         );
       }
+      return false;
     } finally {
       setLoadingData(false);
     }
   }, []);
 
+  // Hydrate persistent HttpOnly session cookie immediately on page load
   useEffect(() => {
-    const unsub = initAuthListener((user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (user) {
-        void loadBootstrap();
-      } else {
-        setBootstrap(null);
-        setIsPreviewMode(false);
-        setActiveProjectId('');
-      }
-    });
-    return unsub;
-  }, [loadBootstrap]);
+    let active = true;
+    (async () => {
+      await refreshAuthStatus();
+      await loadBootstrap(true);
+      if (active) setAuthReady(true);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadBootstrap, refreshAuthStatus]);
 
-  const handleGoogleSignIn = async () => {
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (!bootstrap) return;
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [bootstrap]);
+
+  const handleSetupWorkspace = async (payload: {
+    name: string;
+    email: string;
+    password: string;
+    companyName: string;
+  }) => {
     setAuthBusy(true);
     setAuthError(null);
     try {
-      const { user } = await signInWithGoogleWorkspace();
-      setFirebaseUser(user);
-      setAuthReady(true);
-      await loadBootstrap();
+      await setupWorkspace(payload);
+      await refreshAuthStatus();
+      await loadBootstrap(false);
     } catch (err) {
-      setAuthError(formatGoogleAuthError(err));
+      setAuthError(
+        err instanceof Error ? err.message : 'Failed to initialize workspace.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleEmailSignIn = async (payload: {
+    email: string;
+    password?: string;
+  }): Promise<'authenticated' | 'password_required' | 'set_password_required' | 'error'> => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await loginWithEmail(payload);
+      if (res.status === 'authenticated') {
+        await loadBootstrap(false);
+        return 'authenticated';
+      }
+      return res.status;
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
+      return 'error';
     } finally {
       setAuthBusy(false);
     }
   };
 
   const handleSignOut = async () => {
+    try {
+      await logoutSession();
+    } catch {
+      // Best-effort revoke
+    }
+    await logoutWorkspace().catch(() => undefined);
     setBootstrap(null);
-    setFirebaseUser(null);
     setIsPreviewMode(false);
     setActiveProjectId('');
     setConfigProjectScope('');
@@ -203,7 +264,7 @@ export default function App() {
     setAdminTab('overview');
     setMemberTab('my-work');
     setAuthError(null);
-    await logoutWorkspace();
+    await refreshAuthStatus();
   };
 
   const pendingInvitesCount = useMemo(() => {
@@ -219,31 +280,21 @@ export default function App() {
   if (!authReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-600">
-        Initializing DayFlow...
+        Loading DayFlow workspace...
       </div>
     );
   }
 
-  if (!firebaseUser || !bootstrap) {
-    if (firebaseUser && loadingData && !authError) {
-      return (
-        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
-          <div className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-            <div className="h-4 w-32 animate-pulse rounded bg-slate-200" />
-            <div className="h-3 w-full animate-pulse rounded bg-slate-100" />
-            <div className="h-3 w-2/3 animate-pulse rounded bg-slate-100" />
-            <p className="pt-2 text-xs text-slate-500">
-              Loading your DayFlow workspace...
-            </p>
-          </div>
-        </div>
-      );
-    }
+  if (!bootstrap) {
     return (
       <SignInView
         loading={authBusy || loadingData}
         error={authError}
-        onSignIn={handleGoogleSignIn}
+        needsSetup={authStatus.needsSetup}
+        companyName={authStatus.companyName}
+        authMode={authStatus.authMode}
+        onSetupWorkspace={handleSetupWorkspace}
+        onEmailSignIn={handleEmailSignIn}
       />
     );
   }
@@ -257,6 +308,10 @@ export default function App() {
   const effectiveAdminTab = activeAdminNav.some((item) => item.id === adminTab)
     ? adminTab
     : 'overview';
+
+  const currentNavList = showMemberExperience
+    ? MEMBER_NAV.map((n) => ({ id: n.id, label: n.label }))
+    : activeAdminNav.map((n) => ({ id: n.id, label: n.label }));
 
   const togglePreviewMode = () => {
     if (!isAdminOrSuperAdmin) return;
@@ -391,7 +446,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={handleSignOut}
+            onClick={() => void handleSignOut()}
             className="flex w-full items-center justify-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
           >
             <LogOut className="h-3.5 w-3.5 shrink-0" />
@@ -422,7 +477,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Top Bar Contract (Timezone, Project Switcher, Actions & Profile) */}
+        {/* Top Bar Contract (Timezone, Quick Jump, Project Switcher, Actions & Profile) */}
         <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-6 backdrop-blur-sm">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -449,7 +504,18 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCommandOpen(true)}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600 hover:border-slate-300 hover:bg-white whitespace-nowrap shrink-0"
+              title="Open Quick Switcher (Ctrl+K / ⌘K)"
+            >
+              <Command className="h-3.5 w-3.5 text-slate-400" />
+              <span>Quick Jump</span>
+              <kbd className="ml-1 font-mono text-[10px] text-slate-400">⌘K</kbd>
+            </button>
+
             {/* Interactive Project Switcher */}
             <div className="flex items-center gap-1.5">
               <Briefcase
@@ -460,7 +526,7 @@ export default function App() {
                 aria-label="Active workspace project switcher"
                 value={activeProjectId}
                 onChange={(e) => setActiveProjectId(e.target.value)}
-                className="max-w-[180px] sm:max-w-[230px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:border-slate-400 focus:border-blue-600 focus:outline-none"
+                className="max-w-[170px] sm:max-w-[220px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:border-slate-400 focus:border-blue-600 focus:outline-none"
               >
                 <option value="">
                   {isSuperAdmin ? 'All Projects' : 'All Authorized Projects'}
@@ -493,7 +559,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => void loadBootstrap()}
+              onClick={() => void loadBootstrap(false)}
               disabled={loadingData}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
               title="Refresh workspace data"
@@ -501,7 +567,7 @@ export default function App() {
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loadingData ? 'animate-spin' : ''}`}
               />
-              <span className="hidden sm:inline">Refresh</span>
+              <span className="hidden md:inline">Refresh</span>
             </button>
 
             <div className="flex items-center gap-2 border-l border-slate-200 pl-3 text-right">
@@ -528,9 +594,12 @@ export default function App() {
                   onSelectProjectContext={setActiveProjectId}
                   selectedDate={selectedWorkDate || bootstrap.todayInTz}
                   onSelectDate={setSelectedWorkDate}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  quickAddNonce={quickAddNonce}
                 />
               )}
               {memberTab === 'my-projects' && (
@@ -538,7 +607,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
                 />
@@ -549,8 +620,13 @@ export default function App() {
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
                   selectedDate={selectedWorkDate || bootstrap.todayInTz}
-                  onSelectDate={setSelectedWorkDate}
-                  onRefresh={loadBootstrap}
+                  onSelectDate={(d) => {
+                    setSelectedWorkDate(d);
+                    setMemberTab('my-work');
+                  }}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
                 />
@@ -562,7 +638,9 @@ export default function App() {
                   onSelectProjectContext={setActiveProjectId}
                   selectedDate={selectedWorkDate || bootstrap.todayInTz}
                   onSelectDate={setSelectedWorkDate}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
                 />
@@ -574,7 +652,9 @@ export default function App() {
                   onSelectProjectContext={setActiveProjectId}
                   selectedDate={selectedWorkDate || bootstrap.todayInTz}
                   onSelectDate={setSelectedWorkDate}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
                 />
@@ -587,7 +667,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                   onNavigate={(tab) => setAdminTab(tab as AdminTab)}
                 />
@@ -601,7 +683,9 @@ export default function App() {
                     setConfigProjectScope(pid);
                     setAdminTab('work-config');
                   }}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -610,7 +694,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -619,7 +705,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -628,7 +716,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -637,7 +727,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -647,7 +739,9 @@ export default function App() {
                   activeProjectId={activeProjectId}
                   preselectedConfigProjectId={configProjectScope}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -656,7 +750,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -665,7 +761,9 @@ export default function App() {
                   data={bootstrap}
                   activeProjectId={activeProjectId}
                   onSelectProjectContext={setActiveProjectId}
-                  onRefresh={loadBootstrap}
+                  onRefresh={async () => {
+                    await loadBootstrap(false);
+                  }}
                   onToast={pushToast}
                 />
               )}
@@ -674,7 +772,45 @@ export default function App() {
         </main>
       </div>
 
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        projects={bootstrap.projects}
+        activeProjectId={activeProjectId}
+        navItems={currentNavList}
+        onNavigate={(id) => {
+          if (showMemberExperience) setMemberTab(id as MemberTab);
+          else setAdminTab(id as AdminTab);
+        }}
+        onSelectProject={setActiveProjectId}
+        onQuickLogWork={
+          showMemberExperience
+            ? () => {
+                setMemberTab('my-work');
+                setSelectedWorkDate(bootstrap.todayInTz);
+                setQuickAddNonce((n) => n + 1);
+              }
+            : undefined
+        }
+        onJumpToday={
+          showMemberExperience
+            ? () => {
+                setMemberTab('my-work');
+                setSelectedWorkDate(bootstrap.todayInTz);
+              }
+            : undefined
+        }
+      />
+
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <DayFlowApp />
+    </ErrorBoundary>
   );
 }

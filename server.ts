@@ -3,11 +3,22 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
+  clearSessionCookie,
+  createRequireAuth,
+  generateSessionToken,
+  hashPassword,
+  hashSessionToken,
+  parseCookies,
   requireAdminOrSuperAdmin,
-  requireAuth,
   requireSuperAdmin,
+  resolveOrProvisionEmailUser,
+  SESSION_COOKIE_NAME,
+  SESSION_TTL_MS,
+  setSessionCookie,
+  verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth';
 import {
@@ -38,15 +49,22 @@ import {
   snapshotGlobalConfigVersion,
   snapshotProjectConfigVersion,
 } from './server/services';
-import { repository } from './server/store';
+import {
+  createActiveRepository,
+  nextEntityId,
+  type IDataRepository,
+} from './server/store';
 import {
   completeDaySchema,
   dateRegex,
+  emailLoginSchema,
   fieldCreateSchema,
   fieldOptionCreateSchema,
   fieldOptionUpdateSchema,
   fieldUpdateSchema,
   getDateTimePartsInTimezone,
+  initialWorkspaceSetupSchema,
+  profilePasswordSchema,
   projectCreateSchema,
   projectInvitationCreateSchema,
   projectMembershipPatchSchema,
@@ -75,10 +93,23 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const rateWindowMap = new Map<string, number[]>();
-function rateLimit(maxRequests: number, windowMs: number) {
+const RATE_CLEANUP_INTERVAL = setInterval(() => {
+  const cutoff = Date.now() - 120_000;
+  for (const [k, stamps] of rateWindowMap.entries()) {
+    const fresh = stamps.filter((t) => t > cutoff);
+    if (fresh.length === 0) {
+      rateWindowMap.delete(k);
+    } else {
+      rateWindowMap.set(k, fresh);
+    }
+  }
+}, 60_000);
+RATE_CLEANUP_INTERVAL.unref();
+
+function rateLimit(maxRequests: number, windowMs: number, scope = 'api') {
   return (req: Request, res: Response, next: NextFunction): void => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
-    const key = `${ip}:${req.method === 'GET' ? 'read' : 'write'}`;
+    const key = `${scope}:${ip}:${req.method === 'GET' ? 'read' : 'write'}`;
     const now = Date.now();
     const timestamps = (rateWindowMap.get(key) || []).filter(
       (t) => now - t < windowMs
@@ -93,14 +124,15 @@ function rateLimit(maxRequests: number, windowMs: number) {
   };
 }
 
-function sameOriginGuard(req: Request, res: Response, next: NextFunction): void {
+function sameOriginAndCsrfGuard(req: Request, res: Response, next: NextFunction): void {
   const origin = req.headers.origin;
+  const rawForwarded = req.headers['x-forwarded-host'];
+  const forwardedHost = Array.isArray(rawForwarded)
+    ? rawForwarded[0]
+    : rawForwarded?.split(',')[0]?.trim();
+  const host = forwardedHost || req.headers.host;
+
   if (origin) {
-    const rawForwarded = req.headers['x-forwarded-host'];
-    const forwardedHost = Array.isArray(rawForwarded)
-      ? rawForwarded[0]
-      : rawForwarded?.split(',')[0]?.trim();
-    const host = forwardedHost || req.headers.host;
     try {
       const originHost = new URL(origin).host;
       if (host && originHost !== host) {
@@ -112,10 +144,25 @@ function sameOriginGuard(req: Request, res: Response, next: NextFunction): void 
       return;
     }
   }
+
+  // Require explicit Origin or custom X-Requested-With header on cookie-authenticated mutations
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const cookies = parseCookies(req.headers.cookie);
+    const hasSessionCookie = Boolean(cookies[SESSION_COOKIE_NAME]);
+    const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+    if (hasSessionCookie && !hasBearer) {
+      const hasCustomHeader = req.headers['x-requested-with'] === 'DayFlow';
+      if (!origin && !hasCustomHeader) {
+        res.status(403).json({ error: 'Missing CSRF verification header' });
+        return;
+      }
+    }
+  }
+
   next();
 }
 
-async function startServer() {
+export function createApiApp(repository: IDataRepository) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
@@ -126,27 +173,355 @@ async function startServer() {
     next();
   });
 
-  app.use('/api', sameOriginGuard);
-  app.use('/api', rateLimit(300, 60_000));
+  app.use('/api', sameOriginAndCsrfGuard);
+  app.use('/api', rateLimit(300, 60_000, 'global'));
+
+  const requireAuth = createRequireAuth(repository);
+  const authRateLimit = rateLimit(40, 60_000, 'auth');
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+    res.json({
+      status: 'ok',
+      storage: repository.backendName || 'unknown',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // =========================================================================
+  // EMAIL-FIRST PERSISTENT SESSION AUTHENTICATION
+  // =========================================================================
+  app.get('/api/auth/status', async (_req, res, next) => {
+    try {
+      const store = await repository.read();
+      const hasSuperAdmin = store.users.some(
+        (u) => u.role === 'SUPER_ADMIN' && u.status === 'Active'
+      );
+      res.json({
+        needsSetup: !hasSuperAdmin && store.users.length === 0,
+        companyName: store.systemSettings.companyName || 'DayFlow',
+        authMode: store.systemSettings.authMode || 'email_only',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/setup', authRateLimit, async (req, res, next) => {
+    try {
+      const parsed = initialWorkspaceSetupSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          parsed.error.issues[0]?.message || 'Invalid setup input'
+        );
+      }
+      const { name, email, password, companyName } = parsed.data;
+      const rawToken = generateSessionToken();
+      const tokenHash = hashSessionToken(rawToken);
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+
+      const createdUser = await repository.mutate((draft) => {
+        if (draft.users.length > 0) {
+          throw new ServiceError(
+            409,
+            'Workspace is already initialized. Sign in with your registered email.'
+          );
+        }
+
+        if (companyName && companyName.trim()) {
+          draft.systemSettings.companyName = companyName.trim();
+        }
+
+        const userId = nextEntityId(draft, 'user', 'USR', [], 3);
+        const user = {
+          userId,
+          email,
+          name,
+          role: 'SUPER_ADMIN' as const,
+          status: 'Active' as const,
+          lastLoginAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        draft.users.push(user);
+
+        if (!draft.credentials) draft.credentials = {};
+        draft.credentials[userId] = {
+          userId,
+          passwordHash: hashPassword(password),
+          updatedAt: nowIso,
+        };
+
+        if (!draft.sessions) draft.sessions = [];
+        draft.sessions.push({
+          tokenHash,
+          userId,
+          email,
+          createdAt: nowIso,
+          lastSeenAt: nowIso,
+          expiresAt,
+        });
+
+        appendAudit(draft, {
+          actorId: userId,
+          actorEmail: email,
+          actorRole: 'SUPER_ADMIN',
+          action: 'INITIAL_SUPER_ADMIN_PROVISIONED',
+          entityType: 'User',
+          entityId: userId,
+          newValue: { email, role: 'SUPER_ADMIN' },
+        });
+
+        return { ...user, hasPassword: true };
+      });
+
+      setSessionCookie(res, rawToken);
+      res.status(201).json({ status: 'authenticated', user: createdUser });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/login', authRateLimit, async (req, res, next) => {
+    try {
+      const parsed = emailLoginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          parsed.error.issues[0]?.message || 'Enter a valid email address.'
+        );
+      }
+      const { email, password } = parsed.data;
+
+      const storeBefore = await repository.read();
+      if (storeBefore.users.length === 0) {
+        res.status(409).json({
+          error: 'Workspace setup is required before signing in.',
+          needsSetup: true,
+        });
+        return;
+      }
+
+      const resolved = await resolveOrProvisionEmailUser(repository, {
+        email,
+        allowInitialSuperAdminBootstrap: false,
+      });
+
+      if ('errorStatus' in resolved) {
+        res.status(resolved.errorStatus).json({ error: resolved.errorMessage });
+        return;
+      }
+
+      const user = resolved.user;
+      const latestStore = await repository.read();
+      const cred = latestStore.credentials?.[user.userId];
+      const workspaceRequiresPassword =
+        latestStore.systemSettings.authMode === 'password_required';
+      const adminRequiresPassword =
+        Boolean(latestStore.systemSettings.requireAdminPassword) &&
+        (user.role === 'SUPER_ADMIN' || user.role === 'ADMIN');
+
+      // If this user already has a password OR policy requires one, verify it
+      if (cred) {
+        if (!password) {
+          res.json({
+            status: 'password_required',
+            email: user.email,
+            name: user.name,
+          });
+          return;
+        }
+        if (!verifyPassword(password, cred.passwordHash)) {
+          throw new ServiceError(401, 'Incorrect password for this account.');
+        }
+      } else if (workspaceRequiresPassword || adminRequiresPassword) {
+        if (!password) {
+          res.json({
+            status: 'set_password_required',
+            email: user.email,
+            name: user.name,
+          });
+          return;
+        }
+        if (password.length < 6) {
+          throw new ServiceError(
+            400,
+            'Password must be at least 6 characters.'
+          );
+        }
+        const hashed = hashPassword(password);
+        await repository.mutate((draft) => {
+          if (!draft.credentials) draft.credentials = {};
+          draft.credentials[user.userId] = {
+            userId: user.userId,
+            passwordHash: hashed,
+            updatedAt: new Date().toISOString(),
+          };
+          appendAudit(draft, {
+            actorId: user.userId,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: 'USER_PASSWORD_CONFIGURED',
+            entityType: 'Auth',
+            entityId: user.userId,
+          });
+        });
+      }
+
+      const rawToken = generateSessionToken();
+      const tokenHash = hashSessionToken(rawToken);
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+
+      await repository.mutate((draft) => {
+        if (!draft.sessions) draft.sessions = [];
+        // Prune expired sessions and cap per-user sessions to 25
+        draft.sessions = draft.sessions.filter((s) => s.expiresAt > nowIso);
+        const userSessions = draft.sessions.filter(
+          (s) => s.userId === user.userId
+        );
+        if (userSessions.length >= 25) {
+          const oldest = userSessions
+            .slice()
+            .sort((a, b) => a.lastSeenAt.localeCompare(b.lastSeenAt))[0];
+          if (oldest) {
+            draft.sessions = draft.sessions.filter(
+              (s) => s.tokenHash !== oldest.tokenHash
+            );
+          }
+        }
+        draft.sessions.push({
+          tokenHash,
+          userId: user.userId,
+          email: user.email,
+          createdAt: nowIso,
+          lastSeenAt: nowIso,
+          expiresAt,
+        });
+      });
+
+      setSessionCookie(res, rawToken);
+      res.json({
+        status: 'authenticated',
+        user: {
+          ...user,
+          hasPassword: Boolean(
+            cred || workspaceRequiresPassword || adminRequiresPassword
+          ),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res, next) => {
+    try {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawToken = cookies[SESSION_COOKIE_NAME];
+      if (rawToken) {
+        const tokenHash = hashSessionToken(rawToken);
+        await repository.mutate((draft) => {
+          if (draft.sessions) {
+            draft.sessions = draft.sessions.filter(
+              (s) => s.tokenHash !== tokenHash
+            );
+          }
+        });
+      }
+      clearSessionCookie(res);
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/revoke-other-sessions', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const keepHash = req.authSessionTokenHash;
+      await repository.mutate((draft) => {
+        if (draft.sessions) {
+          draft.sessions = draft.sessions.filter(
+            (s) => s.userId !== actor.userId || (keepHash && s.tokenHash === keepHash)
+          );
+        }
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'OTHER_SESSIONS_REVOKED',
+          entityType: 'Auth',
+          entityId: actor.userId,
+        });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/profile/password', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const parsed = profilePasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(
+          400,
+          parsed.error.issues[0]?.message || 'Invalid password payload'
+        );
+      }
+      const { currentPassword, newPassword } = parsed.data;
+      await repository.mutate((draft) => {
+        if (!draft.credentials) draft.credentials = {};
+        const existingCred = draft.credentials[actor.userId];
+        if (existingCred) {
+          if (
+            !currentPassword ||
+            !verifyPassword(currentPassword, existingCred.passwordHash)
+          ) {
+            throw new ServiceError(400, 'Current password is incorrect.');
+          }
+        }
+        draft.credentials[actor.userId] = {
+          userId: actor.userId,
+          passwordHash: hashPassword(newPassword),
+          updatedAt: new Date().toISOString(),
+        };
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: existingCred ? 'USER_PASSWORD_UPDATED' : 'USER_PASSWORD_SET',
+          entityType: 'Auth',
+          entityId: actor.userId,
+        });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // BOOTSTRAP (Strictly Role & Project Isolated)
   app.get('/api/bootstrap', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const user = req.authMember!;
     const nowIso = new Date().toISOString();
-
-    // Expire overdue pending invitations cleanly on read if needed
-    const store = await repository.mutate((draft) => {
-      for (const inv of draft.projectInvitations) {
-        if (inv.invitationStatus === 'Pending' && inv.expiresAt <= nowIso) {
-          inv.invitationStatus = 'Expired';
+    let store = await repository.read();
+    const hasOverdueInvites = store.projectInvitations.some(
+      (inv) => inv.invitationStatus === 'Pending' && inv.expiresAt <= nowIso
+    );
+    if (hasOverdueInvites) {
+      store = await repository.mutate((draft) => {
+        for (const inv of draft.projectInvitations) {
+          if (inv.invitationStatus === 'Pending' && inv.expiresAt <= nowIso) {
+            inv.invitationStatus = 'Expired';
+          }
         }
-      }
-      return structuredClone(draft);
-    });
+        return structuredClone(draft);
+      });
+    }
 
     const { dateStr: todayInTz, timeStr: timeInTz } = getDateTimePartsInTimezone(
       new Date(),
@@ -162,22 +537,27 @@ async function startServer() {
     const sprints = computeSprintOverviews(store, accessibleProjectIds);
     const teamDailyOverview = computeTeamDailyOverview(store, user, todayInTz);
 
-    // Filter memberships strictly to accessible projects
     const visibleMemberships = store.projectMemberships.filter((m) =>
       accessibleProjectIds.has(m.projectId)
     );
 
-    // Users visible to caller:
-    // - SUPER_ADMIN: all users
-    // - ADMIN: active users who share accessible projects + existing Admins (so they can invite Admin/Member) + Members
-    // - MEMBER: active users who share accessible projects
     const sharedUserIds = new Set<string>([user.userId]);
     for (const m of visibleMemberships) {
       sharedUserIds.add(m.userId);
     }
 
+    const managedPeerUserIds = new Set<string>([user.userId]);
+    for (const m of visibleMemberships) {
+      if (manageableProjectIds.has(m.projectId)) {
+        managedPeerUserIds.add(m.userId);
+      }
+    }
+
     const visibleUsers = isSuperAdmin
-      ? store.users
+      ? store.users.map((u) => ({
+          ...u,
+          hasPassword: Boolean(store.credentials?.[u.userId]),
+        }))
       : isAdmin
       ? store.users
           .filter(
@@ -190,14 +570,12 @@ async function startServer() {
           .filter((u) => u.status === 'Active' && sharedUserIds.has(u.userId))
           .map((u) => sanitizeUserForViewer(u, user, false));
 
-    // Pending invitations: those addressed to the current user + invitations for projects caller manages
     const visibleInvitations = store.projectInvitations.filter(
       (inv) =>
         inv.inviteeEmail.toLowerCase() === user.email.toLowerCase() ||
         manageableProjectIds.has(inv.projectId)
     );
 
-    // Work entries strictly filtered to accessible projects & permission scope
     const visibleWorkEntries = isSuperAdmin
       ? store.workEntries
       : isAdmin
@@ -214,10 +592,9 @@ async function startServer() {
     const visibleSubmissions = isSuperAdmin
       ? store.dailySubmissions
       : isAdmin
-      ? store.dailySubmissions.filter((s) => sharedUserIds.has(s.userId))
+      ? store.dailySubmissions.filter((s) => managedPeerUserIds.has(s.userId))
       : store.dailySubmissions.filter((s) => s.userId === user.userId);
 
-    // Effective project config map for accessible projects
     const projectConfigs: Record<
       string,
       {
@@ -235,7 +612,6 @@ async function startServer() {
       (cv) => accessibleProjectIds.has(cv.projectId)
     );
 
-    // Global settings hidden for non-Super Admin except non-sensitive display/policy needed for UI
     const exposedSystemSettings = isSuperAdmin
       ? store.systemSettings
       : {
@@ -271,6 +647,75 @@ async function startServer() {
     });
   });
 
+  // Paginated Work Entries & Audit Logs endpoints for scalable reads
+  app.get('/api/work-entries', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const user = req.authMember!;
+      const store = await repository.read();
+      const accessible = getAccessibleProjectIds(store, user);
+      const manageable = getManageableProjectIds(store, user);
+
+      const projectId = typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+      const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+      const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate.trim() : '';
+      const toDate = typeof req.query.toDate === 'string' ? req.query.toDate.trim() : '';
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+      const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+      const offset = Math.max(Number(req.query.offset) || 0, 0);
+
+      let items = store.workEntries.filter((w) => {
+        if (user.role === 'SUPER_ADMIN') return true;
+        if (!accessible.has(w.projectId)) return false;
+        if (user.role === 'ADMIN') {
+          return manageable.has(w.projectId) || w.userId === user.userId;
+        }
+        return w.userId === user.userId;
+      });
+
+      if (projectId) items = items.filter((w) => w.projectId === projectId);
+      if (userId) items = items.filter((w) => w.userId === userId);
+      if (fromDate) items = items.filter((w) => w.workDate >= fromDate);
+      if (toDate) items = items.filter((w) => w.workDate <= toDate);
+      if (q) {
+        items = items.filter(
+          (w) =>
+            w.summary.toLowerCase().includes(q) ||
+            w.category.toLowerCase().includes(q) ||
+            (w.adoReference || '').toLowerCase().includes(q)
+        );
+      }
+
+      res.json({
+        total: items.length,
+        limit,
+        offset,
+        items: items.slice(offset, offset + limit),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/audit-logs', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const store = await repository.read();
+      const action = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+      const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+      const offset = Math.max(Number(req.query.offset) || 0, 0);
+      const filtered = action
+        ? store.auditLogs.filter((a) => a.action === action)
+        : store.auditLogs;
+      res.json({
+        total: filtered.length,
+        limit,
+        offset,
+        items: filtered.slice(offset, offset + limit),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // =========================================================================
   // PROJECTS & ACCESS CONTROL
   // =========================================================================
@@ -296,7 +741,13 @@ async function startServer() {
         }
 
         const nowIso = new Date().toISOString();
-        const projectId = `PRJ-${String(draft.projects.length + 1).padStart(3, '0')}`;
+        const projectId = nextEntityId(
+          draft,
+          'project',
+          'PRJ',
+          draft.projects.map((p) => p.projectId),
+          3
+        );
         const project: Project = {
           projectId,
           name: input.name,
@@ -313,7 +764,12 @@ async function startServer() {
 
         // Creator automatically receives PROJECT_ADMIN membership
         const membership: ProjectMembership = {
-          membershipId: `PMB-${String(draft.projectMemberships.length + 1).padStart(4, '0')}`,
+          membershipId: nextEntityId(
+            draft,
+            'membership',
+            'PMB',
+            draft.projectMemberships.map((m) => m.membershipId)
+          ),
           projectId,
           userId: actor.userId,
           projectRole: 'PROJECT_ADMIN',
@@ -326,7 +782,12 @@ async function startServer() {
 
         // Snapshot initial project configuration from global defaults
         const cfg: ProjectConfigurationVersion = {
-          configId: `PCFG-${String(draft.projectConfigurationVersions.length + 1).padStart(4, '0')}`,
+          configId: nextEntityId(
+            draft,
+            'proj_config',
+            'PCFG',
+            draft.projectConfigurationVersions.map((c) => c.configId)
+          ),
           projectId,
           version: 1,
           configurationData: {
@@ -456,7 +917,12 @@ async function startServer() {
           existingMem.updatedAt = nowIso;
         } else {
           draft.projectMemberships.push({
-            membershipId: `PMB-${String(draft.projectMemberships.length + 1).padStart(4, '0')}`,
+            membershipId: nextEntityId(
+              draft,
+              'membership',
+              'PMB',
+              draft.projectMemberships.map((m) => m.membershipId)
+            ),
             projectId,
             userId: targetUser.userId,
             projectRole: 'PROJECT_ADMIN',
@@ -566,7 +1032,12 @@ async function startServer() {
         ).toISOString();
 
         const invitation: ProjectInvitation = {
-          invitationId: `INV-${String(draft.projectInvitations.length + 1).padStart(4, '0')}`,
+          invitationId: nextEntityId(
+            draft,
+            'invitation',
+            'INV',
+            draft.projectInvitations.map((i) => i.invitationId)
+          ),
           projectId,
           inviteeEmail: email,
           assignedProjectRole: projectRole,
@@ -645,7 +1116,12 @@ async function startServer() {
           membership = existingMem;
         } else {
           membership = {
-            membershipId: `PMB-${String(draft.projectMemberships.length + 1).padStart(4, '0')}`,
+            membershipId: nextEntityId(
+              draft,
+              'membership',
+              'PMB',
+              draft.projectMemberships.map((m) => m.membershipId)
+            ),
             projectId: inv.projectId,
             userId: actor.userId,
             projectRole: finalRole,
@@ -895,13 +1371,21 @@ async function startServer() {
         }
 
         const nowIso = new Date().toISOString();
-        const workId = `WRK-${String(draft.workEntries.length + 1).padStart(4, '0')}`;
+        const workId = nextEntityId(
+          draft,
+          'work_entry',
+          'WRK',
+          draft.workEntries.map((w) => w.workId)
+        );
         const entry = {
           workId,
           projectId,
           userId: actor.userId,
           workDate,
           configVersion: activeConfig.version,
+          configScope: activeConfig.isProjectOverride
+            ? ('project' as const)
+            : ('global' as const),
           fieldValues: validated.cleaned,
           summary: validated.summary,
           category: validated.category,
@@ -958,7 +1442,9 @@ async function startServer() {
         const cfg = getEntryConfigForValidation(
           draft,
           entry.projectId,
-          entry.configVersion
+          entry.configVersion,
+          entry.configScope,
+          entry.fieldValues
         );
 
         let validated;
@@ -1094,7 +1580,9 @@ async function startServer() {
           const cfg = getEntryConfigForValidation(
             draft,
             entry.projectId,
-            entry.configVersion
+            entry.configVersion,
+            entry.configScope,
+            entry.fieldValues
           );
           try {
             validateDynamicFieldValues(
@@ -1131,7 +1619,12 @@ async function startServer() {
           });
         } else {
           record = {
-            submissionId: `SUB-${String(draft.dailySubmissions.length + 1).padStart(4, '0')}`,
+            submissionId: nextEntityId(
+              draft,
+              'submission',
+              'SUB',
+              draft.dailySubmissions.map((s) => s.submissionId)
+            ),
             userId: actor.userId,
             workDate,
             entryCount: entries.length,
@@ -1264,7 +1757,13 @@ async function startServer() {
           );
         }
         const nowIso = new Date().toISOString();
-        const sprintId = `SPR-${String(draft.sprints.length + 1).padStart(3, '0')}`;
+        const sprintId = nextEntityId(
+          draft,
+          'sprint',
+          'SPR',
+          draft.sprints.map((s) => s.sprintId),
+          3
+        );
         const sprint = {
           sprintId,
           projectId: input.projectId,
@@ -1373,7 +1872,13 @@ async function startServer() {
           throw new ServiceError(409, `A user with ${input.email} already exists.`);
         }
         const nowIso = new Date().toISOString();
-        const userId = `USR-${String(draft.users.length + 1).padStart(3, '0')}`;
+        const userId = nextEntityId(
+          draft,
+          'user',
+          'USR',
+          draft.users.map((u) => u.userId),
+          3
+        );
         const user = {
           userId,
           email: input.email,
@@ -1395,7 +1900,12 @@ async function startServer() {
               ? 'PROJECT_MEMBER'
               : input.projectRole || 'PROJECT_MEMBER';
           draft.projectMemberships.push({
-            membershipId: `PMB-${String(draft.projectMemberships.length + 1).padStart(4, '0')}`,
+            membershipId: nextEntityId(
+              draft,
+              'membership',
+              'PMB',
+              draft.projectMemberships.map((m) => m.membershipId)
+            ),
             projectId: input.projectId,
             userId: user.userId,
             projectRole: assignedProjRole,
@@ -1472,7 +1982,14 @@ async function startServer() {
         const prev = structuredClone(target);
         if (patch.name !== undefined) target.name = patch.name;
         if (patch.role !== undefined) target.role = patch.role;
-        if (patch.status !== undefined) target.status = patch.status;
+        if (patch.status !== undefined) {
+          target.status = patch.status;
+          if (patch.status === 'Inactive' && draft.sessions) {
+            draft.sessions = draft.sessions.filter(
+              (s) => s.userId !== target.userId
+            );
+          }
+        }
         target.updatedAt = new Date().toISOString();
 
         const action =
@@ -2366,6 +2883,12 @@ async function startServer() {
     });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const repository = await createActiveRepository();
+  const app = createApiApp(repository);
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
@@ -2393,9 +2916,25 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`DayFlow server listening on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down DayFlow server...`);
+    httpServer.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

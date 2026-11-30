@@ -1,11 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import type {
+  AuditLogEntry,
+  DailySubmission,
   Project,
   ProjectConfigurationVersion,
+  ProjectInvitation,
   ProjectMembership,
+  Sprint,
   StoreData,
   SystemSettings,
+  UserCredentialRecord,
+  UserRecord,
+  UserSessionRecord,
+  WorkEntry,
   WorkFieldConfigVersion,
   WorkFieldDefinition,
   WorkFieldOption,
@@ -14,6 +24,7 @@ import type {
 export interface IDataRepository {
   read(): Promise<StoreData>;
   mutate<T>(fn: (draft: StoreData) => Promise<T> | T): Promise<T>;
+  backendName?: 'firestore' | 'local_file' | 'memory';
 }
 
 const DEFAULT_SETTINGS: SystemSettings = {
@@ -25,6 +36,8 @@ const DEFAULT_SETTINGS: SystemSettings = {
   allowMemberEntryDeletion: true,
   minNoWorkReasonLength: 10,
   activeConfigVersion: 1,
+  authMode: 'email_only',
+  requireAdminPassword: true,
 };
 
 export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
@@ -104,14 +117,13 @@ export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
       updatedAt: nowIso,
     },
     {
-      fieldId: 'fld_ado_ref',
-      label: 'ADO Ticket Reference',
+      fieldId: 'fld_ado',
+      label: 'Azure DevOps Work Item / Link',
       fieldType: 'short_text',
       systemRole: 'ado_ref',
       required: false,
-      placeholder: 'e.g., ADO-1420 or https://dev.azure.com/...',
-      helpText:
-        'Manual Azure DevOps ticket ID or URL (Azure DevOps remains source of truth).',
+      placeholder: 'e.g. ADO-1428 or https://dev.azure.com/org/project/_workitems/edit/1428',
+      helpText: 'Optional reference to Azure DevOps ticket ID or URL.',
       validation: { maxLength: 500 },
       displayOrder: 6,
       active: true,
@@ -121,13 +133,13 @@ export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
     },
     {
       fieldId: 'fld_blocker',
-      label: 'Blocker / Dependency',
-      fieldType: 'long_text',
+      label: 'Blocker / Impediment',
+      fieldType: 'short_text',
       systemRole: 'blocker',
       required: false,
-      placeholder: 'Describe any dependency or blocker if status is Blocked...',
-      helpText: 'Highlighted in Sprint Overview and Team Work when populated.',
-      validation: { maxLength: 1000 },
+      placeholder: 'Mention dependencies or blockers if status is Blocked...',
+      helpText: 'Visible to Admins in Daily Team Overview.',
+      validation: { maxLength: 400 },
       displayOrder: 7,
       active: true,
       archived: false,
@@ -136,12 +148,12 @@ export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
     },
     {
       fieldId: 'fld_notes',
-      label: 'Additional Notes',
+      label: 'Notes / Follow-up',
       fieldType: 'long_text',
       systemRole: 'notes',
       required: false,
-      placeholder: 'Any handoff or context notes...',
-      helpText: '',
+      placeholder: 'Carry-forward context or review notes...',
+      helpText: 'Helps when continuing work across days.',
       validation: { maxLength: 1000 },
       displayOrder: 8,
       active: true,
@@ -156,21 +168,20 @@ export function createDefaultOptions(nowIso: string): WorkFieldOption[] {
   const categories = [
     'Development',
     'Bug Fix',
+    'Testing / QA',
     'Code Review',
-    'Testing',
-    'Research',
-    'Meeting',
-    'Deployment',
-    'Support',
+    'Design / Architecture',
+    'DevOps / Release',
     'Documentation',
-    'Other',
+    'Meeting / Collaboration',
+    'Support',
   ];
 
-  const categoryOptions: WorkFieldOption[] = categories.map((cat, idx) => ({
+  const categoryOptions: WorkFieldOption[] = categories.map((label, idx) => ({
     optionId: `opt_cat_${idx + 1}`,
     fieldId: 'fld_category',
-    label: cat,
-    value: cat,
+    label,
+    value: label,
     displayOrder: idx + 1,
     active: true,
     createdAt: nowIso,
@@ -211,12 +222,23 @@ export function createDefaultOptions(nowIso: string): WorkFieldOption[] {
       createdAt: nowIso,
       updatedAt: nowIso,
     },
+    {
+      optionId: 'opt_st_4',
+      fieldId: 'fld_status',
+      label: 'In Review',
+      value: 'In Review',
+      semanticStatus: 'in_progress',
+      displayOrder: 4,
+      active: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
   ];
 
   return [...categoryOptions, ...statusOptions];
 }
 
-function createInitialStore(): StoreData {
+export function createInitialStore(): StoreData {
   const nowIso = new Date().toISOString();
   const fields = createDefaultFields(nowIso);
   const options = createDefaultOptions(nowIso);
@@ -230,6 +252,9 @@ function createInitialStore(): StoreData {
 
   return {
     users: [],
+    credentials: {},
+    sessions: [],
+    counters: {},
     projects: [],
     projectMemberships: [],
     projectInvitations: [],
@@ -245,12 +270,106 @@ function createInitialStore(): StoreData {
   };
 }
 
+/**
+ * Monotonic, collision-free ID allocator.
+ * Never reuses IDs after deletions.
+ */
+export function nextEntityId(
+  draft: StoreData,
+  counterKey: string,
+  prefix: string,
+  existingIds: string[],
+  padLength = 4
+): string {
+  if (!draft.counters) draft.counters = {};
+  let maxExisting = draft.counters[counterKey] || 0;
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${escaped}-(\\d+)$`);
+  for (const id of existingIds) {
+    const match = re.exec(id);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (!Number.isNaN(n) && n > maxExisting) {
+        maxExisting = n;
+      }
+    }
+  }
+  const next = maxExisting + 1;
+  draft.counters[counterKey] = next;
+  return `${prefix}-${String(next).padStart(padLength, '0')}`;
+}
+
+function normalizeStore(parsed: Partial<StoreData>): StoreData {
+  const base = createInitialStore();
+  return {
+    users: Array.isArray(parsed.users) ? parsed.users : [],
+    credentials:
+      parsed.credentials && typeof parsed.credentials === 'object'
+        ? parsed.credentials
+        : {},
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    counters:
+      parsed.counters && typeof parsed.counters === 'object'
+        ? parsed.counters
+        : {},
+    projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+    projectMemberships: Array.isArray(parsed.projectMemberships)
+      ? parsed.projectMemberships
+      : [],
+    projectInvitations: Array.isArray(parsed.projectInvitations)
+      ? parsed.projectInvitations
+      : [],
+    projectConfigurationVersions: Array.isArray(
+      parsed.projectConfigurationVersions
+    )
+      ? parsed.projectConfigurationVersions
+      : [],
+    workEntries: Array.isArray(parsed.workEntries) ? parsed.workEntries : [],
+    dailySubmissions: Array.isArray(parsed.dailySubmissions)
+      ? parsed.dailySubmissions
+      : [],
+    sprints: Array.isArray(parsed.sprints) ? parsed.sprints : [],
+    workFieldDefinitions:
+      Array.isArray(parsed.workFieldDefinitions) &&
+      parsed.workFieldDefinitions.length > 0
+        ? parsed.workFieldDefinitions
+        : base.workFieldDefinitions,
+    workFieldOptions:
+      Array.isArray(parsed.workFieldOptions) && parsed.workFieldOptions.length > 0
+        ? parsed.workFieldOptions
+        : base.workFieldOptions,
+    workFieldConfigurationVersions:
+      Array.isArray(parsed.workFieldConfigurationVersions) &&
+      parsed.workFieldConfigurationVersions.length > 0
+        ? parsed.workFieldConfigurationVersions
+        : base.workFieldConfigurationVersions,
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    systemSettings: {
+      ...base.systemSettings,
+      ...(parsed.systemSettings || {}),
+    },
+  };
+}
+
 function migrateLegacyStore(store: StoreData): boolean {
   let changed = false;
   const nowIso = new Date().toISOString();
 
   if (store.systemSettings.companyName === 'WorkLedger') {
     store.systemSettings.companyName = 'DayFlow';
+    changed = true;
+  }
+
+  if (!store.credentials) {
+    store.credentials = {};
+    changed = true;
+  }
+  if (!store.sessions) {
+    store.sessions = [];
+    changed = true;
+  }
+  if (!store.counters) {
+    store.counters = {};
     changed = true;
   }
 
@@ -307,7 +426,12 @@ function migrateLegacyStore(store: StoreData): boolean {
 
     for (const u of store.users) {
       const m: ProjectMembership = {
-        membershipId: `PMB-${String(store.projectMemberships.length + 1).padStart(4, '0')}`,
+        membershipId: nextEntityId(
+          store,
+          'membership',
+          'PMB',
+          store.projectMemberships.map((x) => x.membershipId)
+        ),
         projectId: defaultProject.projectId,
         userId: u.userId,
         projectRole:
@@ -339,13 +463,14 @@ function migrateLegacyStore(store: StoreData): boolean {
 }
 
 export class SerializedStoreRepository implements IDataRepository {
+  readonly backendName = 'local_file' as const;
   private readonly filePath: string;
   private queue: Promise<unknown> = Promise.resolve();
   private cached: StoreData | null = null;
 
   constructor(filePath?: string) {
     this.filePath =
-      filePath || path.resolve(process.cwd(), '.data', 'workledger-v3-store.json');
+      filePath || path.resolve(process.cwd(), '.data', 'dayflow-store.json');
   }
 
   private async ensureLoaded(): Promise<StoreData> {
@@ -355,55 +480,28 @@ export class SerializedStoreRepository implements IDataRepository {
     await fs.promises.mkdir(dir, { recursive: true });
     try {
       const raw = await fs.promises.readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<StoreData>;
-      const base = createInitialStore();
-      this.cached = {
-        users: Array.isArray(parsed.users) ? parsed.users : [],
-        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-        projectMemberships: Array.isArray(parsed.projectMemberships)
-          ? parsed.projectMemberships
-          : [],
-        projectInvitations: Array.isArray(parsed.projectInvitations)
-          ? parsed.projectInvitations
-          : [],
-        projectConfigurationVersions: Array.isArray(
-          parsed.projectConfigurationVersions
-        )
-          ? parsed.projectConfigurationVersions
-          : [],
-        workEntries: Array.isArray(parsed.workEntries) ? parsed.workEntries : [],
-        dailySubmissions: Array.isArray(parsed.dailySubmissions)
-          ? parsed.dailySubmissions
-          : [],
-        sprints: Array.isArray(parsed.sprints) ? parsed.sprints : [],
-        workFieldDefinitions:
-          Array.isArray(parsed.workFieldDefinitions) &&
-          parsed.workFieldDefinitions.length > 0
-            ? parsed.workFieldDefinitions
-            : base.workFieldDefinitions,
-        workFieldOptions:
-          Array.isArray(parsed.workFieldOptions) && parsed.workFieldOptions.length > 0
-            ? parsed.workFieldOptions
-            : base.workFieldOptions,
-        workFieldConfigurationVersions:
-          Array.isArray(parsed.workFieldConfigurationVersions) &&
-          parsed.workFieldConfigurationVersions.length > 0
-            ? parsed.workFieldConfigurationVersions
-            : base.workFieldConfigurationVersions,
-        auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-        systemSettings: {
-          ...base.systemSettings,
-          ...(parsed.systemSettings || {}),
-        },
-      };
+      this.cached = normalizeStore(JSON.parse(raw) as Partial<StoreData>);
       if (migrateLegacyStore(this.cached)) {
         await this.persist(this.cached);
       }
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        this.cached = createInitialStore();
-        await this.persist(this.cached);
+        // Migrate legacy filename if present
+        const legacyPath = path.resolve(
+          process.cwd(),
+          '.data',
+          'workledger-v3-store.json'
+        );
+        if (this.filePath !== legacyPath && fs.existsSync(legacyPath)) {
+          const legacyRaw = await fs.promises.readFile(legacyPath, 'utf8');
+          this.cached = normalizeStore(JSON.parse(legacyRaw) as Partial<StoreData>);
+          migrateLegacyStore(this.cached);
+          await this.persist(this.cached);
+        } else {
+          this.cached = createInitialStore();
+          await this.persist(this.cached);
+        }
       } else {
         throw err;
       }
@@ -442,4 +540,412 @@ export class SerializedStoreRepository implements IDataRepository {
   }
 }
 
-export const repository: IDataRepository = new SerializedStoreRepository();
+export class InMemoryStoreRepository implements IDataRepository {
+  readonly backendName = 'memory' as const;
+  private queue: Promise<unknown> = Promise.resolve();
+  private data: StoreData;
+
+  constructor(initial?: StoreData) {
+    this.data = initial ? normalizeStore(initial) : createInitialStore();
+  }
+
+  async read(): Promise<StoreData> {
+    const run = this.queue.then(() => structuredClone(this.data));
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async mutate<T>(fn: (draft: StoreData) => Promise<T> | T): Promise<T> {
+    const run = this.queue.then(async () => {
+      const draft = structuredClone(this.data);
+      const result = await fn(draft);
+      this.data = draft;
+      return result;
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+}
+
+interface FirebaseConfigFile {
+  projectId: string;
+  firestoreDatabaseId?: string;
+}
+
+function stripUndefinedDeep<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return val;
+}
+
+function getAdminFirestore(): Firestore {
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const raw = fs.readFileSync(cfgPath, 'utf8');
+  const cfg = JSON.parse(raw) as FirebaseConfigFile;
+  if (!cfg.projectId || cfg.projectId === 'remixed-project-id') {
+    throw new Error('Firebase projectId is missing or unconfigured.');
+  }
+  const app =
+    getApps().length > 0 ? getApp() : initializeApp({ projectId: cfg.projectId });
+  const dbId = cfg.firestoreDatabaseId;
+  if (dbId && dbId !== '(default)' && dbId !== 'remixed-firestore-database-id') {
+    return getFirestore(app, dbId);
+  }
+  return getFirestore(app);
+}
+
+/**
+ * Firestore-backed repository storing each entity collection independently so
+ * documents stay small (<1MB) and survive container restarts / Cloud Run deploys.
+ */
+export class FirestoreStoreRepository implements IDataRepository {
+  readonly backendName = 'firestore' as const;
+  private readonly db: Firestore;
+  private queue: Promise<unknown> = Promise.resolve();
+  private cached: StoreData | null = null;
+  private lastSyncAt = 0;
+  private readonly syncTtlMs = 2500;
+
+  constructor(db?: Firestore) {
+    this.db = db || getAdminFirestore();
+  }
+
+  async probe(): Promise<boolean> {
+    try {
+      await this.db.collection('systemSettings').doc('global').get();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async loadFromFirestore(): Promise<StoreData> {
+    const [
+      settingsDoc,
+      countersDoc,
+      usersSnap,
+      credsSnap,
+      sessionsSnap,
+      projectsSnap,
+      membershipsSnap,
+      invitationsSnap,
+      projConfigsSnap,
+      entriesSnap,
+      submissionsSnap,
+      sprintsSnap,
+      fieldsSnap,
+      optionsSnap,
+      fieldVersionsSnap,
+      auditsSnap,
+    ] = await Promise.all([
+      this.db.collection('systemSettings').doc('global').get(),
+      this.db.collection('systemSettings').doc('counters').get(),
+      this.db.collection('users').get(),
+      this.db.collection('credentials').get(),
+      this.db.collection('sessions').get(),
+      this.db.collection('projects').get(),
+      this.db.collection('projectMemberships').get(),
+      this.db.collection('projectInvitations').get(),
+      this.db.collection('projectConfigurationVersions').get(),
+      this.db.collection('workEntries').get(),
+      this.db.collection('dailySubmissions').get(),
+      this.db.collection('sprints').get(),
+      this.db.collection('workFieldDefinitions').get(),
+      this.db.collection('workFieldOptions').get(),
+      this.db.collection('workFieldConfigurationVersions').get(),
+      this.db.collection('auditLogs').get(),
+    ]);
+
+    if (!settingsDoc.exists && usersSnap.empty && projectsSnap.empty) {
+      // First-time Firestore initialization (import local fallback store if one exists)
+      let initial = createInitialStore();
+      const candidatePaths = [
+        path.resolve(process.cwd(), '.data', 'dayflow-store.json'),
+        path.resolve(process.cwd(), '.data', 'workledger-v3-store.json'),
+      ];
+      for (const candidate of candidatePaths) {
+        if (fs.existsSync(candidate)) {
+          try {
+            const raw = await fs.promises.readFile(candidate, 'utf8');
+            initial = normalizeStore(JSON.parse(raw) as Partial<StoreData>);
+            migrateLegacyStore(initial);
+            break;
+          } catch {
+            // ignore corrupted local file
+          }
+        }
+      }
+      await this.commitDiff(null, initial);
+      this.cached = initial;
+      this.lastSyncAt = Date.now();
+      return initial;
+    }
+
+    const credentials: Record<string, UserCredentialRecord> = {};
+    for (const d of credsSnap.docs) {
+      const rec = d.data() as UserCredentialRecord;
+      credentials[d.id] = rec;
+    }
+
+    const nowIso = new Date().toISOString();
+    const sessions = sessionsSnap.docs
+      .map((d) => d.data() as UserSessionRecord)
+      .filter((s) => s.expiresAt > nowIso);
+
+    const parsed: Partial<StoreData> = {
+      systemSettings: settingsDoc.exists
+        ? (settingsDoc.data() as SystemSettings)
+        : structuredClone(DEFAULT_SETTINGS),
+      counters: countersDoc.exists
+        ? (countersDoc.data() as Record<string, number>)
+        : {},
+      users: usersSnap.docs.map((d) => d.data() as UserRecord),
+      credentials,
+      sessions,
+      projects: projectsSnap.docs
+        .map((d) => d.data() as Project)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      projectMemberships: membershipsSnap.docs.map(
+        (d) => d.data() as ProjectMembership
+      ),
+      projectInvitations: invitationsSnap.docs
+        .map((d) => d.data() as ProjectInvitation)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      projectConfigurationVersions: projConfigsSnap.docs.map(
+        (d) => d.data() as ProjectConfigurationVersion
+      ),
+      workEntries: entriesSnap.docs
+        .map((d) => d.data() as WorkEntry)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      dailySubmissions: submissionsSnap.docs
+        .map((d) => d.data() as DailySubmission)
+        .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt)),
+      sprints: sprintsSnap.docs
+        .map((d) => d.data() as Sprint)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      workFieldDefinitions: fieldsSnap.docs
+        .map((d) => d.data() as WorkFieldDefinition)
+        .sort((a, b) => a.displayOrder - b.displayOrder),
+      workFieldOptions: optionsSnap.docs
+        .map((d) => d.data() as WorkFieldOption)
+        .sort((a, b) => a.displayOrder - b.displayOrder),
+      workFieldConfigurationVersions: fieldVersionsSnap.docs
+        .map((d) => d.data() as WorkFieldConfigVersion)
+        .sort((a, b) => a.version - b.version),
+      auditLogs: auditsSnap.docs
+        .map((d) => d.data() as AuditLogEntry)
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
+    };
+
+    const normalized = normalizeStore(parsed);
+    if (migrateLegacyStore(normalized)) {
+      await this.commitDiff(parsed as StoreData, normalized);
+    }
+    this.cached = normalized;
+    this.lastSyncAt = Date.now();
+    return normalized;
+  }
+
+  private async commitDiff(
+    prev: StoreData | null,
+    next: StoreData
+  ): Promise<void> {
+    type Op =
+      | { type: 'set'; col: string; id: string; data: unknown }
+      | { type: 'delete'; col: string; id: string };
+    const ops: Op[] = [];
+
+    const diffRecordMap = <T>(
+      col: string,
+      prevItems: Array<{ id: string; val: T }>,
+      nextItems: Array<{ id: string; val: T }>
+    ) => {
+      const prevMap = new Map(prevItems.map((i) => [i.id, JSON.stringify(i.val)]));
+      const nextIds = new Set<string>();
+      for (const item of nextItems) {
+        nextIds.add(item.id);
+        const serialized = JSON.stringify(item.val);
+        if (prevMap.get(item.id) !== serialized) {
+          ops.push({ type: 'set', col, id: item.id, data: stripUndefinedDeep(item.val) });
+        }
+      }
+      for (const item of prevItems) {
+        if (!nextIds.has(item.id)) {
+          ops.push({ type: 'delete', col, id: item.id });
+        }
+      }
+    };
+
+    if (!prev || JSON.stringify(prev.systemSettings) !== JSON.stringify(next.systemSettings)) {
+      ops.push({
+        type: 'set',
+        col: 'systemSettings',
+        id: 'global',
+        data: stripUndefinedDeep(next.systemSettings),
+      });
+    }
+    if (!prev || JSON.stringify(prev.counters || {}) !== JSON.stringify(next.counters || {})) {
+      ops.push({
+        type: 'set',
+        col: 'systemSettings',
+        id: 'counters',
+        data: stripUndefinedDeep(next.counters || {}),
+      });
+    }
+
+    diffRecordMap(
+      'users',
+      (prev?.users || []).map((u) => ({ id: u.userId, val: u })),
+      next.users.map((u) => ({ id: u.userId, val: u }))
+    );
+    diffRecordMap(
+      'credentials',
+      Object.entries(prev?.credentials || {}).map(([id, val]) => ({ id, val })),
+      Object.entries(next.credentials || {}).map(([id, val]) => ({ id, val }))
+    );
+    diffRecordMap(
+      'sessions',
+      (prev?.sessions || []).map((s) => ({ id: s.tokenHash, val: s })),
+      (next.sessions || []).map((s) => ({ id: s.tokenHash, val: s }))
+    );
+    diffRecordMap(
+      'projects',
+      (prev?.projects || []).map((p) => ({ id: p.projectId, val: p })),
+      next.projects.map((p) => ({ id: p.projectId, val: p }))
+    );
+    diffRecordMap(
+      'projectMemberships',
+      (prev?.projectMemberships || []).map((m) => ({ id: m.membershipId, val: m })),
+      next.projectMemberships.map((m) => ({ id: m.membershipId, val: m }))
+    );
+    diffRecordMap(
+      'projectInvitations',
+      (prev?.projectInvitations || []).map((i) => ({ id: i.invitationId, val: i })),
+      next.projectInvitations.map((i) => ({ id: i.invitationId, val: i }))
+    );
+    diffRecordMap(
+      'projectConfigurationVersions',
+      (prev?.projectConfigurationVersions || []).map((c) => ({ id: c.configId, val: c })),
+      next.projectConfigurationVersions.map((c) => ({ id: c.configId, val: c }))
+    );
+    diffRecordMap(
+      'workEntries',
+      (prev?.workEntries || []).map((w) => ({ id: w.workId, val: w })),
+      next.workEntries.map((w) => ({ id: w.workId, val: w }))
+    );
+    diffRecordMap(
+      'dailySubmissions',
+      (prev?.dailySubmissions || []).map((s) => ({ id: s.submissionId, val: s })),
+      next.dailySubmissions.map((s) => ({ id: s.submissionId, val: s }))
+    );
+    diffRecordMap(
+      'sprints',
+      (prev?.sprints || []).map((s) => ({ id: s.sprintId, val: s })),
+      next.sprints.map((s) => ({ id: s.sprintId, val: s }))
+    );
+    diffRecordMap(
+      'workFieldDefinitions',
+      (prev?.workFieldDefinitions || []).map((f) => ({ id: f.fieldId, val: f })),
+      next.workFieldDefinitions.map((f) => ({ id: f.fieldId, val: f }))
+    );
+    diffRecordMap(
+      'workFieldOptions',
+      (prev?.workFieldOptions || []).map((o) => ({ id: o.optionId, val: o })),
+      next.workFieldOptions.map((o) => ({ id: o.optionId, val: o }))
+    );
+    diffRecordMap(
+      'workFieldConfigurationVersions',
+      (prev?.workFieldConfigurationVersions || []).map((v) => ({
+        id: `v${v.version}`,
+        val: v,
+      })),
+      next.workFieldConfigurationVersions.map((v) => ({
+        id: `v${v.version}`,
+        val: v,
+      }))
+    );
+    diffRecordMap(
+      'auditLogs',
+      (prev?.auditLogs || []).map((a) => ({ id: a.auditId, val: a })),
+      next.auditLogs.map((a) => ({ id: a.auditId, val: a }))
+    );
+
+    if (ops.length === 0) return;
+
+    const CHUNK = 450;
+    for (let i = 0; i < ops.length; i += CHUNK) {
+      const batch = this.db.batch();
+      for (const op of ops.slice(i, i + CHUNK)) {
+        const ref = this.db.collection(op.col).doc(op.id);
+        if (op.type === 'set') {
+          batch.set(ref, op.data as FirebaseFirestore.DocumentData);
+        } else {
+          batch.delete(ref);
+        }
+      }
+      await batch.commit();
+    }
+  }
+
+  private async ensureFresh(force = false): Promise<StoreData> {
+    if (!this.cached || force || Date.now() - this.lastSyncAt > this.syncTtlMs) {
+      return this.loadFromFirestore();
+    }
+    return this.cached;
+  }
+
+  async read(): Promise<StoreData> {
+    const run = this.queue.then(async () => {
+      const data = await this.ensureFresh(false);
+      return structuredClone(data);
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async mutate<T>(fn: (draft: StoreData) => Promise<T> | T): Promise<T> {
+    const run = this.queue.then(async () => {
+      const current = await this.ensureFresh(false);
+      const draft = structuredClone(current);
+      const result = await fn(draft);
+      await this.commitDiff(current, draft);
+      this.cached = draft;
+      this.lastSyncAt = Date.now();
+      return result;
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+}
+
+export async function createActiveRepository(): Promise<IDataRepository> {
+  if (process.env.DAYFLOW_USE_LOCAL_STORE !== 'true') {
+    try {
+      const firestoreRepo = new FirestoreStoreRepository();
+      const ok = await firestoreRepo.probe();
+      if (ok) {
+        console.log('DayFlow persistence: Firestore active.');
+        return firestoreRepo;
+      }
+      console.warn(
+        'DayFlow persistence: Firestore access unavailable (missing IAM role); falling back to local store.'
+      );
+    } catch (err) {
+      console.warn(
+        'DayFlow persistence: Firestore initialization skipped; falling back to local store.',
+        err instanceof Error ? err.message : ''
+      );
+    }
+  }
+  return new SerializedStoreRepository();
+}

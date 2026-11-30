@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   FIELD_TYPE_LABELS,
+  type AuthMode,
   type FieldType,
   type SemanticWorkStatus,
   type WorkFieldDefinition,
@@ -1403,8 +1404,11 @@ export const AdminReportsScreen: React.FC<AdminViewProps> = ({
       'ADOReference',
       'CreatedAtUTC',
     ];
-    const escapeCell = (v: unknown) =>
-      `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const escapeCell = (v: unknown) => {
+      const str = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
 
     const rows = scopedEntries.map((w) => [
       w.workId,
@@ -2022,6 +2026,12 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
   const [minNoWorkReasonLength, setMinNoWorkReasonLength] = useState(
     String(data.systemSettings.minNoWorkReasonLength)
   );
+  const [authMode, setAuthMode] = useState<AuthMode>(
+    data.systemSettings.authMode || 'email_only'
+  );
+  const [requireAdminPassword, setRequireAdminPassword] = useState(
+    data.systemSettings.requireAdminPassword ?? true
+  );
 
   // Google Sheets State
   const [sheetTitle, setSheetTitle] = useState(
@@ -2067,6 +2077,8 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
           blockPersonalDomains,
           allowMemberEntryDeletion,
           minNoWorkReasonLength: Number(minNoWorkReasonLength) || 10,
+          authMode,
+          requireAdminPassword,
         }),
       });
       onToast('success', 'System settings saved and logged.');
@@ -2295,7 +2307,45 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
               />
             </div>
 
-            <div className="sm:col-span-2 space-y-3 border-t border-slate-100 pt-4">
+            <div className="sm:col-span-2 space-y-4 border-t border-slate-100 pt-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Workspace Sign-In Policy
+                </label>
+                <select
+                  value={authMode}
+                  onChange={(e) => setAuthMode(e.target.value as AuthMode)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="email_only">
+                    Email-Only Instant Sign-In (Pre-added members enter email once)
+                  </option>
+                  <option value="password_required">
+                    Password Required for All Users
+                  </option>
+                </select>
+                <p className="mt-1 text-xs text-slate-500">
+                  Signed-in sessions stay logged in on the user&apos;s browser until they click Sign Out. Individual users who configure a password in Profile always verify their password.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 text-sm text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={requireAdminPassword}
+                  onChange={(e) => setRequireAdminPassword(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+                />
+                <span>
+                  <span className="font-medium">
+                    Require password for Admin &amp; Super Admin accounts
+                  </span>
+                  <span className="block text-xs text-slate-500">
+                    Recommended safeguard when Email-Only sign-in is enabled for team members.
+                  </span>
+                </span>
+              </label>
+
               <label className="flex items-start gap-2.5 text-sm text-slate-800">
                 <input
                   type="checkbox"

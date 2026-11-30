@@ -419,4 +419,23 @@ export const settingsUpdateSchema = z.object({
   blockPersonalDomains: z.boolean().optional(),
   allowMemberEntryDeletion: z.boolean().optional(),
   minNoWorkReasonLength: z.number().int().min(3).max(200).optional(),
+  authMode: z.enum(['email_only', 'password_required']).optional(),
+  requireAdminPassword: z.boolean().optional(),
+});
+
+export const initialWorkspaceSetupSchema = z.object({
+  name: z.string().trim().min(2, 'Full name must be at least 2 characters').max(120),
+  email: z.string().trim().email('Valid email address is required').transform((v) => v.toLowerCase()),
+  password: z.string().min(6, 'Password must be at least 6 characters').max(128),
+  companyName: z.string().trim().min(2).max(120).optional(),
+});
+
+export const emailLoginSchema = z.object({
+  email: z.string().trim().email('Valid email address is required').transform((v) => v.toLowerCase()),
+  password: z.string().max(128).optional(),
+});
+
+export const profilePasswordSchema = z.object({
+  currentPassword: z.string().max(128).optional(),
+  newPassword: z.string().min(6, 'Password must be at least 6 characters').max(128),
 });

@@ -19,12 +19,11 @@ import {
   type SprintStatus,
   type UserRecord,
   type UserRole,
-  type WorkEntry,
-  type WorkFieldDefinition,
 } from '../types';
 import {
   apiRequest,
   formatUtcInTimezone,
+  getEntryFieldsFromBootstrap,
   isHttpUrl,
   type BootstrapPayload,
 } from '../lib/api';
@@ -39,29 +38,6 @@ export interface AdminViewProps {
   onRefresh: () => Promise<void>;
   onToast: (tone: 'success' | 'error' | 'info', message: string) => void;
   onNavigate?: (tab: string) => void;
-}
-
-function getFieldsForEntry(
-  data: BootstrapPayload,
-  entry: WorkEntry
-): WorkFieldDefinition[] {
-  const project = data.projects.find((p) => p.projectId === entry.projectId);
-  if (project?.useProjectConfig) {
-    const pv = data.projectConfigurationVersions.find(
-      (v) => v.projectId === entry.projectId && v.version === entry.configVersion
-    );
-    if (pv) {
-      return pv.configurationData.fields
-        .slice()
-        .sort((a, b) => a.displayOrder - b.displayOrder);
-    }
-  }
-  const found = data.workFieldConfigurationVersions.find(
-    (v) => v.version === entry.configVersion
-  );
-  return (found ? found.fields : data.workFieldDefinitions)
-    .slice()
-    .sort((a, b) => a.displayOrder - b.displayOrder);
 }
 
 function renderDynamicValue(val: FieldValue | undefined): string {
@@ -314,6 +290,105 @@ export const AdminOverviewScreen: React.FC<AdminViewProps> = ({
             </p>
           </div>
         </div>
+      )}
+
+      {/* Team Delivery & Submission Pulse */}
+      {(scopedEntries.length > 0 || data.teamDailyOverview.length > 0) && (
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-display font-semibold text-slate-900">
+                Work Outcome Breakdown
+              </span>
+              <span className="font-mono text-slate-500 tabular-nums">
+                {scopedEntries.length} total entries
+              </span>
+            </div>
+            {scopedEntries.length === 0 ? (
+              <p className="text-xs text-slate-500">No entries recorded yet.</p>
+            ) : (
+              (() => {
+                const done = scopedEntries.filter((e) => e.semanticStatus === 'completed').length;
+                const prog = scopedEntries.filter((e) => e.semanticStatus === 'in_progress').length;
+                const blk = scopedEntries.filter((e) => e.semanticStatus === 'blocked').length;
+                const tot = scopedEntries.length;
+                return (
+                  <>
+                    <div className="flex h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                      {done > 0 && (
+                        <div
+                          style={{ width: `${(done / tot) * 100}%` }}
+                          className="bg-emerald-600"
+                        />
+                      )}
+                      {prog > 0 && (
+                        <div
+                          style={{ width: `${(prog / tot) * 100}%` }}
+                          className="bg-amber-500"
+                        />
+                      )}
+                      {blk > 0 && (
+                        <div
+                          style={{ width: `${(blk / tot) * 100}%` }}
+                          className="bg-red-600"
+                        />
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-4 font-mono text-xs tabular-nums">
+                      <span className="text-emerald-700">
+                        {done} Completed ({Math.round((done / tot) * 100)}%)
+                      </span>
+                      <span className="text-amber-700">
+                        {prog} In Progress ({Math.round((prog / tot) * 100)}%)
+                      </span>
+                      <span className="text-red-700">
+                        {blk} Blocked ({Math.round((blk / tot) * 100)}%)
+                      </span>
+                    </div>
+                  </>
+                );
+              })()
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-display font-semibold text-slate-900">
+                Daily Submission Completion ({data.todayInTz})
+              </span>
+              <span className="font-mono text-slate-500 tabular-nums">
+                {submittedTodayCount} / {data.teamDailyOverview.length} submitted
+              </span>
+            </div>
+            {data.teamDailyOverview.length === 0 ? (
+              <p className="text-xs text-slate-500">No active members in scope.</p>
+            ) : (
+              <>
+                <div className="flex h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                  <div
+                    style={{
+                      width: `${
+                        (submittedTodayCount / data.teamDailyOverview.length) * 100
+                      }%`,
+                    }}
+                    className="bg-blue-700"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4 font-mono text-xs tabular-nums text-slate-600">
+                  <span className="text-blue-800">
+                    {Math.round(
+                      (submittedTodayCount / data.teamDailyOverview.length) * 100
+                    )}
+                    % Daily Readiness
+                  </span>
+                  <span className="text-amber-700">
+                    {pendingTodayCount} Pending / Open
+                  </span>
+                </div>
+              </>
+            )}
+          </div>
+        </section>
       )}
 
       {/* Prominent One-Click Weekly Summary Generator */}
@@ -941,7 +1016,7 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
                   const sub = submissionMap.get(
                     `${entry.userId}::${entry.workDate}`
                   );
-                  const fields = getFieldsForEntry(data, entry);
+                  const fields = getEntryFieldsFromBootstrap(data, entry);
                   const proj = projectMap.get(entry.projectId);
                   return (
                     <tr key={entry.workId} className="hover:bg-slate-50 align-top">
@@ -1807,8 +1882,10 @@ export const AdminUsersScreen: React.FC<AdminViewProps> = ({
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
+  const [addMode, setAddMode] = useState<'single' | 'bulk'>('single');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
+  const [bulkText, setBulkText] = useState('');
   const [role, setRole] = useState<UserRole>('MEMBER');
   const [initialProjectId, setInitialProjectId] = useState(
     activeProjectId || ''
@@ -1859,34 +1936,88 @@ export const AdminUsersScreen: React.FC<AdminViewProps> = ({
     e.preventDefault();
     setBusy(true);
     setError(null);
+    const chosenGlobalRole: UserRole = isSuperAdmin ? role : 'MEMBER';
+    const projRolePayload =
+      initialProjectId && chosenGlobalRole !== 'MEMBER'
+        ? initialProjectRole
+        : initialProjectId
+        ? 'PROJECT_MEMBER'
+        : undefined;
+
     try {
-      const chosenGlobalRole: UserRole = isSuperAdmin ? role : 'MEMBER';
-      await apiRequest('/api/team', {
-        method: 'POST',
-        body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          name: name.trim(),
-          role: chosenGlobalRole,
-          status: 'Active',
-          projectId: initialProjectId || undefined,
-          projectRole:
-            initialProjectId && chosenGlobalRole !== 'MEMBER'
-              ? initialProjectRole
-              : initialProjectId
-              ? 'PROJECT_MEMBER'
-              : undefined,
-        }),
-      });
-      onToast(
-        'success',
-        `Added ${email.trim()} (${chosenGlobalRole})${
-          initialProjectId ? ' with project access.' : '.'
-        }`
-      );
-      setEmail('');
-      setName('');
+      if (addMode === 'single') {
+        await apiRequest('/api/team', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: email.trim().toLowerCase(),
+            name: name.trim(),
+            role: chosenGlobalRole,
+            status: 'Active',
+            projectId: initialProjectId || undefined,
+            projectRole: projRolePayload,
+          }),
+        });
+        onToast(
+          'success',
+          `Added ${email.trim()} (${chosenGlobalRole})${
+            initialProjectId ? ' with project access.' : '.'
+          }`
+        );
+        setEmail('');
+        setName('');
+      } else {
+        const rawTokens = bulkText
+          .split(/[\n,;]+/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        if (rawTokens.length === 0) {
+          throw new Error('Paste at least one email address.');
+        }
+
+        let added = 0;
+        const failures: string[] = [];
+        for (const token of rawTokens) {
+          const angleMatch = token.match(/^(.+?)\s*<([^>]+)>$/);
+          const entryEmail = (angleMatch ? angleMatch[2] : token).trim().toLowerCase();
+          const entryName = angleMatch
+            ? angleMatch[1].trim()
+            : entryEmail.split('@')[0]?.replace(/[._-]+/g, ' ') || 'Team Member';
+          try {
+            await apiRequest('/api/team', {
+              method: 'POST',
+              body: JSON.stringify({
+                email: entryEmail,
+                name: entryName.length >= 2 ? entryName : `${entryName} User`,
+                role: chosenGlobalRole,
+                status: 'Active',
+                projectId: initialProjectId || undefined,
+                projectRole: projRolePayload,
+              }),
+            });
+            added += 1;
+          } catch (err) {
+            failures.push(
+              `${entryEmail}: ${err instanceof Error ? err.message : 'failed'}`
+            );
+          }
+        }
+        if (added > 0) {
+          onToast(
+            'success',
+            `Added ${added} team account${added === 1 ? '' : 's'}${
+              failures.length > 0 ? ` (${failures.length} skipped)` : '.'
+            }`
+          );
+        }
+        if (failures.length > 0) {
+          setError(failures.slice(0, 5).join(' · '));
+        } else {
+          setBulkText('');
+        }
+      }
+
       setRole('MEMBER');
-      setShowAddForm(false);
+      if (addMode === 'single') setShowAddForm(false);
       await onRefresh();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to add user';
@@ -1979,12 +2110,38 @@ export const AdminUsersScreen: React.FC<AdminViewProps> = ({
           onSubmit={handleAddUser}
           className="rounded-xl border border-slate-300 bg-white p-6 shadow-sm space-y-4"
         >
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              {isSuperAdmin
-                ? 'Pre-Authorize Workspace Account'
-                : 'Add Team Member Account'}
-            </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                {isSuperAdmin
+                  ? 'Pre-Authorize Workspace Account'
+                  : 'Add Team Member Account'}
+              </h2>
+              <div className="flex rounded-lg bg-slate-100 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setAddMode('single')}
+                  className={`rounded-md px-2.5 py-1 font-medium ${
+                    addMode === 'single'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Single
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAddMode('bulk')}
+                  className={`rounded-md px-2.5 py-1 font-medium ${
+                    addMode === 'bulk'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600'
+                  }`}
+                >
+                  Bulk Paste
+                </button>
+              </div>
+            </div>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
@@ -1995,34 +2152,52 @@ export const AdminUsersScreen: React.FC<AdminViewProps> = ({
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700">
-                Full Name *
-              </label>
-              <input
-                type="text"
-                required
-                minLength={2}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Jane Doe"
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
+            {addMode === 'single' ? (
+              <>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Full Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="Jane Doe"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-xs font-medium text-slate-700">
-                Work Email *
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="jane@company.com"
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Work Email *
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="jane@company.com"
+                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700">
+                  Team Emails (one per line or comma-separated) *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={bulkText}
+                  onChange={(e) => setBulkText(e.target.value)}
+                  placeholder={'alex@company.com\nJane Doe <jane@company.com>\nsam@company.com'}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-medium text-slate-700">

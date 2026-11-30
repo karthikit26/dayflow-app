@@ -1,0 +1,233 @@
+{
+  "entities": {
+    "UserRecord": {
+      "title": "UserRecord",
+      "description": "Registered DayFlow workspace member, admin, or super admin profile.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "avatarUrl": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "MEMBER"] },
+        "status": { "type": "string", "enum": ["Active", "Inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "name", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserCredential": {
+      "title": "UserCredential",
+      "description": "Server-only scrypt password hash record isolated from user profile reads.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 64 },
+        "passwordHash": { "type": "string", "maxLength": 512 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "passwordHash", "updatedAt"]
+    },
+    "UserSession": {
+      "title": "UserSession",
+      "description": "Server-only persistent opaque session token hash for stay-signed-in cookies.",
+      "type": "object",
+      "properties": {
+        "tokenHash": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "email": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tokenHash", "userId", "email", "createdAt", "lastSeenAt", "expiresAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "DayFlow project workspace with optional isolated field configuration.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "ownerUserId": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "enum": ["Active", "Inactive", "Archived"] },
+        "useProjectConfig": { "type": "boolean" },
+        "activeConfigVersion": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "name", "ownerUserId", "status", "useProjectConfig", "activeConfigVersion", "createdAt", "updatedAt"]
+    },
+    "ProjectMembership": {
+      "title": "ProjectMembership",
+      "description": "Maps a user to a project with PROJECT_ADMIN or PROJECT_MEMBER role.",
+      "type": "object",
+      "properties": {
+        "membershipId": { "type": "string", "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "projectRole": { "type": "string", "enum": ["PROJECT_ADMIN", "PROJECT_MEMBER"] },
+        "membershipStatus": { "type": "string", "enum": ["Active", "Inactive"] },
+        "invitedBy": { "type": "string", "maxLength": 254 },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["membershipId", "projectId", "userId", "projectRole", "membershipStatus", "joinedAt", "updatedAt"]
+    },
+    "ProjectInvitation": {
+      "title": "ProjectInvitation",
+      "description": "Email-based project invitation record.",
+      "type": "object",
+      "properties": {
+        "invitationId": { "type": "string", "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "inviteeEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "assignedProjectRole": { "type": "string", "enum": ["PROJECT_ADMIN", "PROJECT_MEMBER"] },
+        "invitedBy": { "type": "string", "maxLength": 254 },
+        "invitationStatus": { "type": "string", "enum": ["Pending", "Accepted", "Revoked", "Expired"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invitationId", "projectId", "inviteeEmail", "assignedProjectRole", "invitationStatus", "expiresAt", "createdAt"]
+    },
+    "Sprint": {
+      "title": "Sprint",
+      "description": "Project-scoped sprint cycle.",
+      "type": "object",
+      "properties": {
+        "sprintId": { "type": "string", "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 120 },
+        "objective": { "type": "string", "maxLength": 1000 },
+        "startDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "endDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "status": { "type": "string", "enum": ["Planned", "Active", "Completed", "Archived"] },
+        "createdBy": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sprintId", "projectId", "name", "startDate", "endDate", "status", "createdAt", "updatedAt"]
+    },
+    "WorkEntry": {
+      "title": "WorkEntry",
+      "description": "Individual daily work entry bound to a project and config version.",
+      "type": "object",
+      "properties": {
+        "workId": { "type": "string", "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "workDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "configVersion": { "type": "number" },
+        "configScope": { "type": "string", "enum": ["global", "project"] },
+        "summary": { "type": "string", "maxLength": 600 },
+        "category": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "maxLength": 120 },
+        "semanticStatus": { "type": "string", "enum": ["completed", "in_progress", "blocked"] },
+        "sprintId": { "type": "string", "maxLength": 64 },
+        "adoReference": { "type": "string", "maxLength": 500 },
+        "relatedWorkId": { "type": "string", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workId", "projectId", "userId", "workDate", "configVersion", "summary", "semanticStatus", "createdAt", "updatedAt"]
+    },
+    "DailySubmission": {
+      "title": "DailySubmission",
+      "description": "End-of-day submission lock state per user and date.",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 64 },
+        "workDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "entryCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Submitted", "Reopened"] },
+        "noWorkReason": { "type": "string", "maxLength": 1000 },
+        "submittedBy": { "type": "string", "maxLength": 254 },
+        "submittedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["submissionId", "userId", "workDate", "entryCount", "status", "submittedBy", "submittedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Immutable audit trail record for governance events.",
+      "type": "object",
+      "properties": {
+        "auditId": { "type": "string", "maxLength": 80 },
+        "actorId": { "type": "string", "maxLength": 64 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "actorRole": { "type": "string" },
+        "action": { "type": "string", "maxLength": 120 },
+        "entityType": { "type": "string", "maxLength": 64 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auditId", "actorId", "actorEmail", "actorRole", "action", "entityType", "entityId", "timestamp"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Global workspace policies, timezone, and auth configuration.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "maxLength": 120 },
+        "timezone": { "type": "string", "maxLength": 80 },
+        "authMode": { "type": "string", "enum": ["email_only", "password_required"] },
+        "requireAdminPassword": { "type": "boolean" },
+        "blockPersonalDomains": { "type": "boolean" },
+        "allowMemberEntryDeletion": { "type": "boolean" },
+        "minNoWorkReasonLength": { "type": "number" },
+        "activeConfigVersion": { "type": "number" }
+      },
+      "required": ["companyName", "timezone", "activeConfigVersion"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserRecord" },
+      "description": "Workspace user records (server-only via Admin SDK)"
+    },
+    "/credentials/{userId}": {
+      "schema": { "$ref": "#/entities/UserCredential" },
+      "description": "Isolated password hashes (server-only via Admin SDK)"
+    },
+    "/sessions/{tokenHash}": {
+      "schema": { "$ref": "#/entities/UserSession" },
+      "description": "Opaque persistent session tokens (server-only via Admin SDK)"
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Projects (server-only via Admin SDK)"
+    },
+    "/projectMemberships/{membershipId}": {
+      "schema": { "$ref": "#/entities/ProjectMembership" },
+      "description": "Project memberships (server-only via Admin SDK)"
+    },
+    "/projectInvitations/{invitationId}": {
+      "schema": { "$ref": "#/entities/ProjectInvitation" },
+      "description": "Project invitations (server-only via Admin SDK)"
+    },
+    "/sprints/{sprintId}": {
+      "schema": { "$ref": "#/entities/Sprint" },
+      "description": "Project sprints (server-only via Admin SDK)"
+    },
+    "/workEntries/{workId}": {
+      "schema": { "$ref": "#/entities/WorkEntry" },
+      "description": "Work log entries (server-only via Admin SDK)"
+    },
+    "/dailySubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/DailySubmission" },
+      "description": "Daily submissions (server-only via Admin SDK)"
+    },
+    "/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Audit logs (server-only via Admin SDK)"
+    },
+    "/systemSettings/{docId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Workspace settings singleton (server-only via Admin SDK)"
+    }
+  }
+}

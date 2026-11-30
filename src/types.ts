@@ -4,6 +4,7 @@ export type AccountStatus = 'Active' | 'Inactive';
 export type ProjectStatus = 'Active' | 'Inactive' | 'Archived';
 export type InvitationStatus = 'Pending' | 'Accepted' | 'Revoked' | 'Expired';
 export type SprintStatus = 'Planned' | 'Active' | 'Completed' | 'Archived';
+export type AuthMode = 'email_only' | 'password_required';
 
 export type FieldType =
   | 'short_text'
@@ -55,8 +56,25 @@ export interface UserRecord {
   avatarUrl?: string;
   role: UserRole;
   status: AccountStatus;
+  hasPassword?: boolean;
+  lastLoginAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UserCredentialRecord {
+  userId: string;
+  passwordHash: string;
+  updatedAt: string;
+}
+
+export interface UserSessionRecord {
+  tokenHash: string;
+  userId: string;
+  email: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
 }
 
 export interface Project {
@@ -175,6 +193,7 @@ export interface WorkEntry {
   userId: string;
   workDate: string; // YYYY-MM-DD in company timezone
   configVersion: number;
+  configScope?: 'global' | 'project';
   fieldValues: Record<string, FieldValue>;
   // Normalized derived projections for fast indexing & reporting
   summary: string;
@@ -248,6 +267,8 @@ export interface SystemSettings {
   allowMemberEntryDeletion: boolean;
   minNoWorkReasonLength: number;
   activeConfigVersion: number;
+  authMode?: AuthMode;
+  requireAdminPassword?: boolean;
   linkedSpreadsheetId?: string;
   linkedSpreadsheetUrl?: string;
   lastSheetsSyncAt?: string;
@@ -255,6 +276,9 @@ export interface SystemSettings {
 
 export interface StoreData {
   users: UserRecord[];
+  credentials?: Record<string, UserCredentialRecord>;
+  sessions?: UserSessionRecord[];
+  counters?: Record<string, number>;
   projects: Project[];
   projectMemberships: ProjectMembership[];
   projectInvitations: ProjectInvitation[];

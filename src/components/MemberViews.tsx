@@ -1,23 +1,32 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
+  Calendar,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   Edit3,
   ExternalLink,
   FolderKanban,
+  KeyRound,
   Lock,
+  LogOut,
   Plus,
   Search,
+  ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import type {
-  FieldValue,
-  WorkEntry,
-  WorkFieldDefinition,
-} from '../types';
+import type { FieldValue, WorkEntry } from '../types';
 import {
   apiRequest,
   formatUtcInTimezone,
+  getEntryFieldsFromBootstrap,
+  getWeekBounds,
   isHttpUrl,
+  revokeOtherSessions,
+  shiftIsoDate,
+  updateProfilePassword,
   type BootstrapPayload,
 } from '../lib/api';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -40,29 +49,7 @@ export interface MemberViewProps {
   onRefresh: () => Promise<void>;
   onToast: (tone: 'success' | 'error' | 'info', message: string) => void;
   isPreviewMode: boolean;
-}
-
-function getFieldsForEntry(
-  data: BootstrapPayload,
-  entry: WorkEntry
-): WorkFieldDefinition[] {
-  const project = data.projects.find((p) => p.projectId === entry.projectId);
-  if (project?.useProjectConfig) {
-    const pv = data.projectConfigurationVersions.find(
-      (v) => v.projectId === entry.projectId && v.version === entry.configVersion
-    );
-    if (pv) {
-      return pv.configurationData.fields
-        .slice()
-        .sort((a, b) => a.displayOrder - b.displayOrder);
-    }
-  }
-  const found = data.workFieldConfigurationVersions.find(
-    (v) => v.version === entry.configVersion
-  );
-  return (found ? found.fields : data.workFieldDefinitions)
-    .slice()
-    .sort((a, b) => a.displayOrder - b.displayOrder);
+  quickAddNonce?: number;
 }
 
 function renderFieldDisplayValue(val: FieldValue | undefined): string {
@@ -72,8 +59,25 @@ function renderFieldDisplayValue(val: FieldValue | undefined): string {
   return String(val);
 }
 
+const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function formatShortDayHeader(dateStr: string): { weekday: string; dayNum: string; monthShort: string } {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const weekday = WEEKDAY_SHORT[dt.getUTCDay()];
+  const monthShort = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'UTC',
+    month: 'short',
+  }).format(dt);
+  return {
+    weekday,
+    dayNum: String(d).padStart(2, '0'),
+    monthShort,
+  };
+}
+
 // =============================================================================
-// SCREEN 1: MY WORK (Project-Aware Work Logging)
+// SCREEN 1: MY WORK (Interactive Week Strip, Breakdown, Carry Forward & Logging)
 // =============================================================================
 export const MyWorkScreen: React.FC<MemberViewProps> = ({
   data,
@@ -83,35 +87,31 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
   onRefresh,
   onToast,
   isPreviewMode,
+  quickAddNonce = 0,
 }) => {
   const activeDate = selectedDate || data.todayInTz;
 
-  // Preview mode keeps simulated entries strictly in local memory
   const [previewEntries, setPreviewEntries] = useState<WorkEntry[]>([]);
   const [previewSubmitted, setPreviewSubmitted] = useState(false);
 
-  const realDayEntries = useMemo(
+  const myAllEntries = isPreviewMode
+    ? previewEntries
+    : data.workEntries.filter((w) => w.userId === data.currentUser.userId);
+
+  const dayEntries = useMemo(
     () =>
-      data.workEntries.filter(
+      myAllEntries.filter(
         (w) =>
-          w.userId === data.currentUser.userId &&
           w.workDate === activeDate &&
           (!activeProjectId || w.projectId === activeProjectId)
       ),
-    [data.workEntries, data.currentUser.userId, activeDate, activeProjectId]
+    [myAllEntries, activeDate, activeProjectId]
   );
 
-  const dayEntries = isPreviewMode
-    ? previewEntries.filter(
-        (w) => !activeProjectId || w.projectId === activeProjectId
-      )
-    : realDayEntries;
-
-  const totalDayEntriesCount = isPreviewMode
-    ? previewEntries.length
-    : data.workEntries.filter(
-        (w) => w.userId === data.currentUser.userId && w.workDate === activeDate
-      ).length;
+  const totalDayEntriesCount = useMemo(
+    () => myAllEntries.filter((w) => w.workDate === activeDate).length,
+    [myAllEntries, activeDate]
+  );
 
   const submission = isPreviewMode
     ? previewSubmitted
@@ -140,14 +140,113 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (quickAddNonce > 0 && !isLocked) {
+      setEditingEntry(null);
+      setShowForm(true);
+      setShowCompletePanel(false);
+      setError(null);
+    }
+  }, [quickAddNonce, isLocked]);
+
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.projectId, p.name])),
+    [data.projects]
+  );
+  const activeProjectsSet = useMemo(
+    () =>
+      new Set(
+        data.projects.filter((p) => p.status === 'Active').map((p) => p.projectId)
+      ),
     [data.projects]
   );
   const sprintMap = useMemo(
     () => new Map(data.sprints.map((s) => [s.sprintId, s.name])),
     [data.sprints]
   );
+
+  // Build 7-day interactive week strip centered on activeDate's Mon-Sun week
+  const weekDays = useMemo(() => {
+    const { weekStart } = getWeekBounds(activeDate);
+    const subByDate = new Map(
+      data.dailySubmissions
+        .filter((s) => s.userId === data.currentUser.userId)
+        .map((s) => [s.workDate, s.status])
+    );
+
+    return Array.from({ length: 7 }, (_, i) => {
+      const dateStr = shiftIsoDate(weekStart, i);
+      const count = myAllEntries.filter(
+        (w) =>
+          w.workDate === dateStr &&
+          (!activeProjectId || w.projectId === activeProjectId)
+      ).length;
+      const isFuture = dateStr > data.todayInTz;
+      const status =
+        isPreviewMode && dateStr === activeDate && previewSubmitted
+          ? 'Submitted'
+          : subByDate.get(dateStr) || 'Open';
+      return {
+        dateStr,
+        ...formatShortDayHeader(dateStr),
+        count,
+        status,
+        isFuture,
+        isToday: dateStr === data.todayInTz,
+      };
+    });
+  }, [
+    activeDate,
+    data.dailySubmissions,
+    data.currentUser.userId,
+    data.todayInTz,
+    myAllEntries,
+    activeProjectId,
+    isPreviewMode,
+    previewSubmitted,
+  ]);
+
+  // Day status distribution metrics
+  const dayStats = useMemo(() => {
+    const total = dayEntries.length;
+    const completed = dayEntries.filter((e) => e.semanticStatus === 'completed').length;
+    const inProgress = dayEntries.filter((e) => e.semanticStatus === 'in_progress').length;
+    const blocked = dayEntries.filter((e) => e.semanticStatus === 'blocked').length;
+    return { total, completed, inProgress, blocked };
+  }, [dayEntries]);
+
+  // Carry-forward suggestions: unfinished items from prior days not yet carried to activeDate
+  const carryForwardCandidates = useMemo(() => {
+    if (isLocked || isPreviewMode) return [];
+    const lookbackCutoff = shiftIsoDate(activeDate, -14);
+    const alreadyRelatedToday = new Set(
+      dayEntries.map((e) => e.relatedWorkId).filter(Boolean)
+    );
+    const alreadySameSummaryToday = new Set(
+      dayEntries.map((e) => `${e.projectId}::${e.summary.toLowerCase()}`)
+    );
+
+    return myAllEntries
+      .filter(
+        (e) =>
+          e.workDate < activeDate &&
+          e.workDate >= lookbackCutoff &&
+          (e.semanticStatus === 'in_progress' || e.semanticStatus === 'blocked') &&
+          activeProjectsSet.has(e.projectId) &&
+          (!activeProjectId || e.projectId === activeProjectId) &&
+          !alreadyRelatedToday.has(e.workId) &&
+          !alreadySameSummaryToday.has(`${e.projectId}::${e.summary.toLowerCase()}`)
+      )
+      .slice(0, 3);
+  }, [
+    isLocked,
+    isPreviewMode,
+    activeDate,
+    myAllEntries,
+    dayEntries,
+    activeProjectsSet,
+    activeProjectId,
+  ]);
 
   const handleSaveWork = async (
     projectId: string,
@@ -256,6 +355,31 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
     }
   };
 
+  const handleCarryForwardOrDuplicate = async (source: WorkEntry) => {
+    if (isLocked || isPreviewMode) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiRequest('/api/work-entries', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: source.projectId,
+          workDate: activeDate,
+          fieldValues: source.fieldValues,
+          relatedWorkId: source.workId,
+        }),
+      });
+      onToast('success', `Copied "${source.summary}" to ${activeDate}.`);
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Could not copy work entry.';
+      onToast('error', msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeleteEntry = async () => {
     if (!deleteTarget) return;
     if (isPreviewMode) {
@@ -326,6 +450,8 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
     }
   };
 
+  const nextWeekDate = shiftIsoDate(activeDate, 7);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
@@ -388,27 +514,170 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         </div>
       </div>
 
-      {/* Submission Status Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5 text-sm shadow-xs">
-        <div className="flex items-center gap-3">
-          <span className="text-xs font-medium text-slate-500">
-            Daily Submission Status:
-          </span>
-          <StatusText status={submission?.status || 'Pending'} />
-          {submission?.submittedAt && (
-            <span className="text-xs text-slate-500">
-              Submitted{' '}
-              {formatUtcInTimezone(
-                submission.submittedAt,
-                data.systemSettings.timezone
-              )}
+      {/* Interactive 7-Day Week Navigator Strip */}
+      <section className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <Calendar className="h-3.5 w-3.5 text-slate-400" />
+            <span className="font-medium text-slate-800">Week View</span>
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+              {weekDays[0]?.dateStr} — {weekDays[6]?.dateStr}
             </span>
-          )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                onSelectDate(shiftIsoDate(activeDate, -7));
+                setShowForm(false);
+                setEditingEntry(null);
+              }}
+              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50"
+              title="Previous week"
+              aria-label="Previous week"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onSelectDate(data.todayInTz);
+                setShowForm(false);
+                setEditingEntry(null);
+              }}
+              disabled={activeDate === data.todayInTz}
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              disabled={nextWeekDate > data.todayInTz}
+              onClick={() => {
+                onSelectDate(
+                  nextWeekDate > data.todayInTz ? data.todayInTz : nextWeekDate
+                );
+                setShowForm(false);
+                setEditingEntry(null);
+              }}
+              className="rounded-md border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+              title="Next week"
+              aria-label="Next week"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
-        <div className="font-mono text-xs text-slate-600 tabular-nums">
-          {totalDayEntriesCount} work{' '}
-          {totalDayEntriesCount === 1 ? 'entry' : 'entries'} on {activeDate}
+
+        <div className="grid grid-cols-7 gap-2">
+          {weekDays.map((day) => {
+            const isSelected = day.dateStr === activeDate;
+            return (
+              <button
+                key={day.dateStr}
+                type="button"
+                disabled={day.isFuture}
+                onClick={() => {
+                  onSelectDate(day.dateStr);
+                  setShowForm(false);
+                  setEditingEntry(null);
+                }}
+                className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                  isSelected
+                    ? 'border-blue-700 bg-blue-50/80 text-slate-900'
+                    : day.isFuture
+                    ? 'border-slate-100 bg-slate-50/50 text-slate-300 cursor-not-allowed'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span
+                    className={`font-medium ${
+                      day.isToday ? 'text-blue-700' : 'text-slate-500'
+                    }`}
+                  >
+                    {day.weekday}
+                  </span>
+                  {day.status === 'Submitted' ? (
+                    <span className="font-mono text-[10px] font-semibold text-emerald-700">
+                      Done
+                    </span>
+                  ) : day.status === 'Reopened' ? (
+                    <span className="font-mono text-[10px] font-semibold text-amber-700">
+                      Reopen
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1 flex items-baseline justify-between">
+                  <span className="font-mono text-sm font-semibold tabular-nums">
+                    {day.dayNum}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                    {day.count > 0 ? `${day.count}` : '—'}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
         </div>
+      </section>
+
+      {/* Submission Status & Day Momentum Breakdown */}
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-4 text-sm">
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-medium text-slate-500">
+              Daily Submission:
+            </span>
+            <StatusText status={submission?.status || 'Pending'} />
+            {submission?.submittedAt && (
+              <span className="text-xs text-slate-500">
+                Submitted{' '}
+                {formatUtcInTimezone(
+                  submission.submittedAt,
+                  data.systemSettings.timezone
+                )}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
+            <span className="text-slate-700">
+              {totalDayEntriesCount} total
+            </span>
+            <span className="text-emerald-700">
+              {dayStats.completed} completed
+            </span>
+            <span className="text-amber-700">
+              {dayStats.inProgress} in progress
+            </span>
+            <span className="text-red-700">
+              {dayStats.blocked} blocked
+            </span>
+          </div>
+        </div>
+
+        {dayStats.total > 0 && (
+          <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+            {dayStats.completed > 0 && (
+              <div
+                style={{ width: `${(dayStats.completed / dayStats.total) * 100}%` }}
+                className="bg-emerald-600 transition-all"
+              />
+            )}
+            {dayStats.inProgress > 0 && (
+              <div
+                style={{ width: `${(dayStats.inProgress / dayStats.total) * 100}%` }}
+                className="bg-amber-500 transition-all"
+              />
+            )}
+            {dayStats.blocked > 0 && (
+              <div
+                style={{ width: `${(dayStats.blocked / dayStats.total) * 100}%` }}
+                className="bg-red-600 transition-all"
+              />
+            )}
+          </div>
+        )}
       </div>
 
       {submission?.status === 'Reopened' && (
@@ -435,6 +704,45 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         >
           {error}
         </div>
+      )}
+
+      {/* Carry Forward Suggestions */}
+      {carryForwardCandidates.length > 0 && !showForm && (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Carry Forward Recent In-Progress / Blocked Items
+            </h2>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {carryForwardCandidates.map((item) => (
+              <div
+                key={item.workId}
+                className="flex flex-wrap items-center justify-between gap-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-medium text-slate-900">
+                    {item.summary}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {projectMap.get(item.projectId) || item.projectId} ·{' '}
+                    <span className="font-mono">{item.workDate}</span> ·{' '}
+                    <StatusText status={item.status} />
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleCarryForwardOrDuplicate(item)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <ArrowRight className="h-3.5 w-3.5 text-blue-700" />
+                  <span>Carry to {activeDate}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       {showCompletePanel && !isLocked && (
@@ -532,7 +840,7 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         ) : (
           <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white shadow-xs">
             {dayEntries.map((entry) => {
-              const fields = getFieldsForEntry(data, entry);
+              const fields = getEntryFieldsFromBootstrap(data, entry);
               return (
                 <div key={entry.workId} className="p-5 space-y-3">
                   <div className="flex flex-wrap items-start justify-between gap-4">
@@ -658,20 +966,39 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
 };
 
 // =============================================================================
-// SCREEN 3: MY HISTORY (Project-Aware)
+// SCREEN 3: MY HISTORY (Project-Aware + Copy to Today)
 // =============================================================================
 export const MyHistoryScreen: React.FC<MemberViewProps> = ({
   data,
   activeProjectId,
+  onSelectDate,
+  onRefresh,
+  onToast,
+  isPreviewMode,
 }) => {
   const [search, setSearch] = useState('');
   const [dateFilter, setDateFilter] = useState('');
   const [projectFilter, setProjectFilter] = useState(activeProjectId);
+  const [busyId, setBusyId] = useState<string | null>(null);
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.projectId, p.name])),
     [data.projects]
   );
+  const activeProjectIds = useMemo(
+    () =>
+      new Set(
+        data.projects.filter((p) => p.status === 'Active').map((p) => p.projectId)
+      ),
+    [data.projects]
+  );
+
+  const todaySubmissionLocked = useMemo(() => {
+    const sub = data.dailySubmissions.find(
+      (s) => s.userId === data.currentUser.userId && s.workDate === data.todayInTz
+    );
+    return sub?.status === 'Submitted';
+  }, [data.dailySubmissions, data.currentUser.userId, data.todayInTz]);
 
   const myEntries = data.workEntries.filter(
     (w) => w.userId === data.currentUser.userId
@@ -698,6 +1025,32 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
     }
     return true;
   });
+
+  const handleCopyToToday = async (entry: WorkEntry) => {
+    if (isPreviewMode || todaySubmissionLocked) return;
+    setBusyId(entry.workId);
+    try {
+      await apiRequest('/api/work-entries', {
+        method: 'POST',
+        body: JSON.stringify({
+          projectId: entry.projectId,
+          workDate: data.todayInTz,
+          fieldValues: entry.fieldValues,
+          relatedWorkId: entry.workId,
+        }),
+      });
+      onToast('success', `Copied "${entry.summary}" to today (${data.todayInTz}).`);
+      await onRefresh();
+      onSelectDate(data.todayInTz);
+    } catch (err) {
+      onToast(
+        'error',
+        err instanceof Error ? err.message : 'Unable to copy work entry.'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -765,16 +1118,23 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
               <tr>
                 <th className="px-4 py-3 font-medium">Work Date</th>
                 <th className="px-4 py-3 font-medium">Project</th>
-                <th className="px-4 py-3 font-medium">Work Summary & Fields</th>
+                <th className="px-4 py-3 font-medium">Work Summary &amp; Fields</th>
                 <th className="px-4 py-3 font-medium">Work Status</th>
                 <th className="px-4 py-3 font-medium">ADO Reference</th>
                 <th className="px-4 py-3 font-medium">Day Submission</th>
+                <th className="px-4 py-3 font-medium">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map((entry) => {
                 const sub = subMap.get(entry.workDate);
-                const fields = getFieldsForEntry(data, entry);
+                const fields = getEntryFieldsFromBootstrap(data, entry);
+                const canCopy =
+                  !isPreviewMode &&
+                  !todaySubmissionLocked &&
+                  entry.workDate !== data.todayInTz &&
+                  activeProjectIds.has(entry.projectId);
+
                 return (
                   <tr key={entry.workId} className="hover:bg-slate-50 align-top">
                     <td className="px-4 py-3 font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
@@ -844,6 +1204,21 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
                     </td>
                     <td className="px-4 py-3">
                       <StatusText status={sub?.status || 'Pending'} />
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      {canCopy ? (
+                        <button
+                          type="button"
+                          disabled={busyId === entry.workId}
+                          onClick={() => void handleCopyToToday(entry)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline disabled:opacity-50"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>Copy to Today</span>
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-300">—</span>
+                      )}
                     </td>
                   </tr>
                 );
@@ -951,22 +1326,78 @@ export const TeamOverviewScreen: React.FC<MemberViewProps> = ({
 };
 
 // =============================================================================
-// SCREEN 5: PROFILE (Includes Global Role + Project Assignments)
+// SCREEN 5: PROFILE (Account, Persistent Sessions & Password Security)
 // =============================================================================
-export const MemberProfileScreen: React.FC<MemberViewProps> = ({ data }) => {
+export const MemberProfileScreen: React.FC<MemberViewProps> = ({
+  data,
+  onRefresh,
+  onToast,
+  isPreviewMode,
+}) => {
   const { currentUser, systemSettings } = data;
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isPreviewMode) {
+      onToast('info', 'Password updates are disabled in Member Preview mode.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await updateProfilePassword({
+        currentPassword: currentUser.hasPassword ? currentPassword : undefined,
+        newPassword,
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      onToast(
+        'success',
+        currentUser.hasPassword
+          ? 'Account password updated.'
+          : 'Optional account password configured.'
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(
+        'error',
+        err instanceof Error ? err.message : 'Unable to update password.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevokeOthers = async () => {
+    if (isPreviewMode) return;
+    setBusy(true);
+    try {
+      await revokeOtherSessions();
+      onToast('success', 'All other browser sessions have been signed out.');
+    } catch (err) {
+      onToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to revoke other sessions.'
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="border-b border-slate-200 pb-5">
         <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-          Profile
+          Profile &amp; Session Security
         </h1>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
           <h2 className="font-display text-sm font-semibold text-slate-900">
-            Account & Global Role
+            Account &amp; Global Role
           </h2>
           <dl className="mt-4 grid grid-cols-1 gap-5 sm:grid-cols-2 text-sm">
             <div>
@@ -1031,6 +1462,80 @@ export const MemberProfileScreen: React.FC<MemberViewProps> = ({ data }) => {
               ))}
             </div>
           )}
+        </div>
+
+        {/* Persistent Session & Optional Password Card */}
+        <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs space-y-4 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-slate-600" />
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Persistent Browser Session &amp; Password Protection
+              </h2>
+            </div>
+            <button
+              type="button"
+              disabled={busy || isPreviewMode}
+              onClick={() => void handleRevokeOthers()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out Other Browsers</span>
+            </button>
+          </div>
+
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Your DayFlow session stays active across page reloads and browser restarts until you click Sign Out.{' '}
+            {currentUser.hasPassword
+              ? 'Password protection is currently enabled on your account.'
+              : 'You can optionally set a personal password below if you want password verification on future logins.'}
+          </p>
+
+          <form
+            onSubmit={handlePasswordSubmit}
+            className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end border-t border-slate-100 pt-4"
+          >
+            {currentUser.hasPassword && (
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                {currentUser.hasPassword ? 'New Password' : 'Set Account Password'}
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Minimum 6 characters"
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <button
+                type="submit"
+                disabled={busy || isPreviewMode}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>
+                  {currentUser.hasPassword ? 'Update Password' : 'Set Password'}
+                </span>
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </div>
