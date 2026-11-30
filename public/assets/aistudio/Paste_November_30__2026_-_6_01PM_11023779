@@ -1,0 +1,1223 @@
+# DAYFLOW — EXTENDED MASTER IMPLEMENTATION SPECIFICATION
+## Automated Sprints, Work Calendar, Holiday & Leave Management, Flexible Work Logging, Reports and Performance
+
+## 1. CONTEXT AND OBJECTIVE
+
+You are continuing development of the existing DayFlow application.
+
+This specification extends the previously established DayFlow Master Product, Architecture and Production Implementation Specification.
+
+All previous requirements remain mandatory. Do not remove, weaken or contradict previously established functionality.
+
+Act as a Senior Software Architect, Full-Stack Engineer, UI/UX Designer, Security Engineer and Performance Engineer.
+
+First inspect the existing source code, application architecture, backend APIs, Google Sheets structure, authentication, role permissions, sprint management, work logging, reports and deployment configuration.
+
+Do not blindly rebuild the application.
+
+Preserve existing working functionality and integrate the new features into the existing architecture.
+
+The objective is to make DayFlow a polished, reliable and high-performance internal team work-management and sprint-visibility platform.
+
+All requirements in this specification are mandatory.
+
+---
+
+# 2. FOUNDATIONAL ARCHITECTURAL REQUIREMENT: SHARED WORK CALENDAR ENGINE
+
+Before implementing the new sprint, holiday, leave and reporting features, introduce a centralized **Work Calendar Engine**.
+
+This is a core architectural component, not an optional utility.
+
+All modules must use the same calendar service for business-date calculations.
+
+The Work Calendar Engine must be the authoritative source for:
+
+- Standard working days.
+- Weekly boundaries.
+- Sprint start and end dates.
+- Sprint numbering periods.
+- Financial-year boundaries.
+- Public and company holidays.
+- Project-specific holidays.
+- Individual leave.
+- Historical work dates.
+- Reporting periods.
+- Team availability.
+- Work-entry validation.
+- Sprint-based summary generation.
+
+Do not implement independent date-calculation logic in different screens or services.
+
+All modules must consume the same calendar APIs or shared business logic.
+
+This prevents discrepancies between the Dashboard, Work History, Sprint Overview, Team Overview, Reports, Holiday Calendar, Leave Calendar and Weekly Summary.
+
+## 2.1 Standard Working Week
+
+The standard working week is:
+
+**Monday to Friday.**
+
+Saturday and Sunday are non-working days by default.
+
+This must apply consistently across the entire application.
+
+Never use a Sunday-to-Saturday or rolling seven-day period as the default working week.
+
+The working week must affect:
+
+- Sprint generation.
+- Sprint boundaries.
+- Weekly summaries.
+- Work reports.
+- Dashboard calculations.
+- Work history.
+- Team availability.
+- Date filters.
+- Project reports.
+- Member reports.
+- Sprint reports.
+- Calendar views.
+
+Use the configured business timezone.
+
+Default timezone: Asia/Kolkata (IST).
+
+Super Admin controls the company-wide timezone.
+
+Store timestamps in UTC and calculate business dates using the configured timezone.
+
+Support DST correctly for other configured timezones.
+
+## 2.2 Calendar Engine Consistency
+
+Create reusable services for:
+
+- Get current working week.
+- Get previous working week.
+- Get next working week.
+- Get sprint for a business date.
+- Get sprint start and end.
+- Get financial year for a date.
+- Determine whether a date is a working day.
+- Determine whether a date is a holiday.
+- Determine whether a Member is on leave.
+- Get team availability for a date range.
+- Get reporting period for a sprint.
+
+Every feature must use these shared calculations.
+
+A date calculation must produce the same result everywhere in DayFlow.
+
+---
+
+# 3. AUTOMATIC WEEKLY SPRINT ENGINE
+
+Every standard working week represents one sprint.
+
+Replace the assumption that Admins must manually create every weekly sprint.
+
+The backend must generate and manage weekly sprints automatically.
+
+## 3.1 Automatic Sprint Lifecycle
+
+The standard sprint lifecycle is:
+
+- Starts Monday at 12:00 AM.
+- Runs throughout Monday to Friday.
+- Closes Friday at 11:59 PM.
+- Saturday and Sunday are outside the sprint.
+- The next sprint starts the following Monday at 12:00 AM.
+
+Use the configured business timezone.
+
+The scheduled Friday closure must be treated as the sprint's authoritative end boundary.
+
+Do not accidentally extend a sprint because the application was offline.
+
+## 3.2 Sprint Naming and Numbering
+
+Support automatically incrementing sprint names.
+
+Example:
+
+- Sprint 16 (FY 27)
+- Sprint 17 (FY 27)
+- Sprint 18 (FY 27)
+- Sprint 19 (FY 27)
+
+The next standard sprint should receive the next valid sequence number automatically.
+
+Sprint naming must be configurable through authorized settings.
+
+Support:
+
+- Sprint name prefix.
+- Sprint numbering sequence.
+- Financial-year label.
+- Financial-year start date.
+- Numbering reset policy.
+- Naming template.
+- Manual sprint-name correction.
+
+Suggested naming template:
+
+`Sprint {number} (FY {financial_year})`
+
+Do not hardcode January as the financial-year start.
+
+Allow the organization to configure its financial-year start date.
+
+Make the numbering reset at financial-year transition configurable.
+
+Maintain uniqueness within the appropriate project and sequence.
+
+## 3.3 Sprint Creation and Uniqueness
+
+Generate one standard sprint per project per working week.
+
+Every sprint must contain:
+
+- Unique Sprint ID.
+- Project ID.
+- Sprint number.
+- Sprint name.
+- Financial year.
+- Start date.
+- End date.
+- Status.
+- Created timestamp.
+- Created by or automation identity.
+- Configuration version.
+- Closed timestamp.
+- Pause and resume history.
+- Manual modifications.
+
+Prevent duplicate sprint creation.
+
+Support multiple projects with independent project-level sprint records.
+
+Never share one project's sprint records with another project.
+
+## 3.4 Automatic Sprint Scheduling
+
+The backend must own sprint transitions.
+
+Do not rely on:
+- Browser timers.
+- Frontend JavaScript.
+- A user keeping the application open.
+- Manual page refreshes.
+- User activity.
+
+Use a reliable backend scheduler or managed scheduled job.
+
+Implement:
+
+- Idempotent scheduled operations.
+- Unique sprint-per-project-per-week protection.
+- Concurrency protection.
+- Execution logging.
+- Failure monitoring.
+- Retry handling.
+- Missed-job recovery.
+- Timezone-aware scheduling.
+- Duplicate prevention.
+
+### Mandatory downtime recovery
+
+If DayFlow is unavailable at Friday's scheduled closing time:
+
+- The next successful scheduler execution must identify the missed transition.
+- Close the sprint using its original scheduled Friday boundary.
+- Preserve the correct historical end timestamp.
+- Generate or prepare the following sprint according to the lifecycle rules.
+- Avoid duplicate sprint creation.
+- Record the recovery operation.
+
+The system must never extend a Friday sprint simply because a scheduled job did not execute on time.
+
+Use idempotent recovery operations so repeated executions produce the same final state.
+
+## 3.5 Sprint Pause and Resume
+
+Admin must be able to pause and resume sprints in authorized projects.
+
+Supported states:
+
+- Scheduled.
+- Active.
+- Paused.
+- Closed.
+- Archived.
+
+When pausing:
+
+- Record the Admin.
+- Record the timestamp.
+- Record the reason if provided.
+- Display a clear Paused state.
+- Preserve all work entries.
+- Preserve sprint history.
+- Prevent accidental modification.
+- Provide an explicit Resume action.
+- Record the action in audit logs.
+
+Important:
+
+Pausing a sprint must not silently alter the standard Monday–Friday calendar or Friday closing boundary.
+
+The original scheduled closure remains authoritative unless an authorized Admin explicitly changes the schedule through an audited exception.
+
+Clearly communicate the paused status when Members attempt to associate new work with that sprint.
+
+Do not silently discard or reassign existing work.
+
+## 3.6 Sprint History
+
+Closed sprints must remain available for historical reporting.
+
+Never overwrite historical sprint records when generating new sprints.
+
+Historical work entries must retain their original sprint associations.
+
+If an Admin makes an authorized historical correction, record it in the audit log.
+
+---
+
+# 4. HOLIDAY MANAGEMENT
+
+Introduce a dedicated Holiday Management module.
+
+Super Admin manages the global company holiday calendar.
+
+Admins can manage project-specific holidays or exceptions only when explicitly authorized.
+
+## 4.1 Holiday Records
+
+Each holiday must support:
+
+- Holiday ID.
+- Name.
+- Start date.
+- End date.
+- Description.
+- Holiday type.
+- Scope.
+- Applicable projects.
+- Optional recurring configuration.
+- Created by.
+- Created timestamp.
+- Updated timestamp.
+
+Support single-day and multi-day holidays.
+
+## 4.2 Manual and Bulk Holiday Upload
+
+Provide manual creation and bulk upload.
+
+Support:
+
+- CSV.
+- XLSX.
+
+Provide a downloadable import template.
+
+Suggested columns:
+
+- Holiday Name.
+- Start Date.
+- End Date.
+- Description.
+- Holiday Type.
+- Scope.
+- Applicable Project.
+
+Before importing:
+
+1. Validate the file.
+2. Validate required fields.
+3. Validate date formats.
+4. Identify duplicate holidays.
+5. Identify overlapping date ranges.
+6. Display an import preview.
+7. Identify valid and invalid rows.
+8. Allow correction or rejection.
+9. Require confirmation before saving.
+10. Display a clear import result.
+
+Do not silently partially import invalid data.
+
+Record import operations in audit logs.
+
+## 4.3 Holiday Calendar
+
+Provide a clean calendar interface.
+
+Support filtering by:
+
+- Year.
+- Month.
+- Project.
+- Holiday type.
+- Global or project-specific scope.
+
+Show holidays in:
+
+- Work Calendar.
+- Sprint Calendar.
+- Team Calendar.
+- Reports.
+
+Important rule:
+
+A holiday does not automatically change the Monday–Friday sprint boundaries.
+
+A sprint remains Monday–Friday even when one or more weekdays are holidays.
+
+A holiday must not automatically create work entries or require work submissions.
+
+Holiday information must be reflected in team availability and reporting.
+
+---
+
+# 5. INDIVIDUAL TEAM MEMBER LEAVE MANAGEMENT
+
+Introduce Individual Leave Management.
+
+Authorized Admins can add and manage leave records for Members within their administered projects.
+
+Super Admin has global visibility and management permissions.
+
+## 5.1 Leave Records
+
+Each leave record must contain:
+
+- Leave ID.
+- User ID.
+- Start date.
+- End date.
+- Leave type.
+- Full-day or half-day.
+- Optional reason.
+- Status.
+- Created by.
+- Created timestamp.
+- Updated timestamp.
+
+Suggested leave types:
+
+- Annual Leave.
+- Sick Leave.
+- Personal Leave.
+- Casual Leave.
+- Unpaid Leave.
+- Other.
+
+Allow Admins to add leave for themselves when authorized.
+
+## 5.2 Leave Calendar
+
+Provide a team availability calendar.
+
+Display:
+
+- Member name.
+- Leave dates.
+- Leave type, according to permissions.
+- Project association.
+- Holiday dates.
+- Current sprint.
+
+Protect sensitive personal information.
+
+Do not unnecessarily expose personal leave reasons to other Members.
+
+## 5.3 Leave Validation
+
+Implement:
+
+- Date validation.
+- Duplicate prevention.
+- Overlap detection.
+- Half-day support.
+- Multi-day leave.
+- Historical leave records.
+- Audited modifications and deletions.
+
+Adding a leave record must not automatically imply that formal leave approval has occurred.
+
+If an approval workflow is introduced later, it must be a separately configurable feature.
+
+## 5.4 Leave Reporting
+
+Leave must be reflected in team availability.
+
+A Member's recorded leave must not be interpreted as missing work or poor performance.
+
+Do not:
+
+- Generate work entries for leave days.
+- Count leave as Completed work.
+- Introduce expected hours.
+- Introduce time tracking.
+
+---
+
+# 6. FLEXIBLE WORK LOGGING
+
+Remove mandatory daily work-entry completion as a condition for normal Member usage.
+
+Members must be able to skip entering work on a particular day and record it later.
+
+Examples:
+
+- Skip Monday and record work on Tuesday.
+- Record Monday's work on Wednesday.
+- Add multiple entries on one day.
+- Have no entry on a holiday.
+- Have no entry on an individual leave day.
+
+All these scenarios must be supported.
+
+## 6.1 Work Date and Creation Date
+
+Maintain separate fields:
+
+- Work Date: date the work actually relates to.
+- Created At: timestamp when the entry was created.
+- Updated At: timestamp of the latest update.
+- Created By: authenticated user who created the entry.
+- Work Owner: Member to whom the work is attributed.
+
+Example:
+
+A Member records Monday's work on Wednesday.
+
+The entry must be associated with Monday and its original sprint, not automatically with Wednesday.
+
+## 6.2 Backdated Entries
+
+Support configurable backdated-entry policies.
+
+Members may record their own missed work.
+
+Admins may add or correct historical work within authorized project scope.
+
+Validate how far back a Member can create or modify entries.
+
+Closed-sprint corrections require explicit authorization and audit logging.
+
+Never silently move work entries between reporting weeks or sprints.
+
+## 6.3 Daily Submission
+
+Daily submission must not be mandatory.
+
+Remove the requirement that a Member must submit work or a no-work reason every working day.
+
+An optional Complete Day mechanism may remain if useful, but it must not block later entries.
+
+Reports must distinguish:
+
+- Work recorded.
+- No work recorded.
+- Holiday.
+- Leave.
+- Non-working day.
+
+Missing work must never be treated as confirmed absence.
+
+---
+
+# 7. ADMIN WORK ENTRY MANAGEMENT
+
+Admin must be able to create work entries:
+
+- For themselves.
+- For Members in projects they administer.
+- For other authorized users within their project scope.
+
+Super Admin can create work entries for any authorized project and Member.
+
+## 7.1 Entry Form
+
+Provide two clear options:
+
+- Add Work for Myself.
+- Add Work for Team Member.
+
+When adding work for another Member:
+
+1. Select authorized project.
+2. Select authorized Member.
+3. Select actual work date.
+4. Load the project's dynamic work configuration.
+5. Enter work details.
+6. Associate a sprint if applicable.
+7. Save.
+
+Use the same dynamic fields and validation as the standard Member form.
+
+## 7.2 Ownership and Attribution
+
+Never confuse the creator with the person whose work is recorded.
+
+Store separately:
+
+- Work Owner User ID.
+- Created By User ID.
+- Created By Role.
+- Project ID.
+- Work Date.
+- Created Timestamp.
+
+The Member must see the entry in their history.
+
+The Admin must remain identifiable as its creator.
+
+Admin-created work must be auditable.
+
+Do not falsely present Admin-created records as direct Member submissions.
+
+Prevent Members from changing creator identity or work ownership through client requests.
+
+---
+
+# 8. PROGRESS AND WORK REPORTS — ALL ROLES
+
+Introduce a dedicated Progress / Work Report module.
+
+It must be accessible to all three roles with role-appropriate permissions.
+
+## 8.1 Member Reports
+
+Members can view:
+
+- Own work history.
+- Weekly work.
+- Sprint work.
+- Project work.
+- Category summaries.
+- Completed work.
+- In-progress work.
+- Historical entries.
+- Relevant holiday and leave calendar information.
+
+Members must not access restricted information belonging to other Members.
+
+## 8.2 Admin Reports
+
+Admins can view:
+
+- Individual Member work.
+- Team work.
+- Project work.
+- Weekly progress.
+- Sprint progress.
+- Completed work.
+- In-progress work.
+- Blocked work.
+- Category distribution.
+- Team availability.
+- Holidays.
+- Authorized leave records.
+- Work creation and correction history.
+
+Only authorized projects and users may appear.
+
+## 8.3 Super Admin Reports
+
+Super Admin can view global reports across all projects.
+
+Support:
+
+- Organization-wide work.
+- Project comparisons.
+- Team progress.
+- Sprint history.
+- Category summaries.
+- User work history.
+- Holiday overview.
+- Leave overview.
+- Record and submission history.
+
+## 8.4 Customizable Columns
+
+Users must be able to:
+
+- Show or hide columns.
+- Reorder columns.
+- Resize columns where supported.
+- Search records.
+- Sort columns.
+- Filter by date.
+- Filter by project.
+- Filter by sprint.
+- Filter by Member where authorized.
+- Filter by status.
+- Filter by category.
+
+Suggested columns:
+
+- Work Date.
+- Project.
+- Member.
+- Work Summary.
+- Description.
+- Category.
+- Status.
+- Sprint.
+- ADO Reference.
+- Created By.
+- Created At.
+- Updated At.
+
+Never expose unauthorized or sensitive columns.
+
+## 8.5 Personal Report Preferences
+
+Save report-column preferences per user.
+
+Member preferences must not overwrite Admin preferences.
+
+Admin preferences must not overwrite Super Admin preferences.
+
+Use the relevant personal workspace or user preferences repository.
+
+Support:
+
+- Default column layout.
+- Custom column layout.
+- Reset to default.
+- Saved filters where useful.
+
+Personal report customization must not alter global report definitions.
+
+## 8.6 Report UX
+
+Provide clean, information-dense and readable reports.
+
+Use:
+
+- Clear tables.
+- Consistent status indicators.
+- Compact summary metrics.
+- Search.
+- Filters.
+- Pagination.
+- Useful empty states.
+- Consistent date formats.
+- Authorized export options.
+
+No work-hour or expected-hours metrics.
+
+All report values must originate from persisted records.
+
+---
+
+# 9. SPRINT-BASED WEEKLY TEAM UPDATE
+
+Improve the existing Weekly Team Summary.
+
+The summary must be sprint-based.
+
+## 9.1 Default Sprint Selection
+
+Automatically select the sprint associated with the current working week.
+
+If today is Monday through Friday, select the current sprint.
+
+If today is Saturday or Sunday, default to the most recently closed sprint and clearly label the selection.
+
+Never generate a misleading weekend report.
+
+## 9.2 Manual Selection
+
+Allow Admins to select:
+
+- Current sprint.
+- Previous sprint.
+- Multiple historical sprints.
+- Specific project sprints.
+
+Super Admin can select across all authorized projects.
+
+Admin must only see authorized project sprints.
+
+## 9.3 Editable Workflow
+
+Implement:
+
+Select Sprint(s)
+→ Generate Summary
+→ Editable Text Box
+→ Review and Correct
+→ Copy Icon.
+
+The generated summary must appear in an editable text area.
+
+The Admin can correct wording, remove items, clarify details and adjust formatting.
+
+The Copy icon must copy the latest edited content.
+
+Regeneration must request confirmation if manual edits exist.
+
+## 9.4 Output Format
+
+Exactly two sections:
+
+Weekly Team Update
+
+Work Completed
+- Actual completed work.
+
+Work In Progress
+- Actual ongoing work.
+
+No additional sections.
+
+No employee names.
+
+No individual attribution.
+
+No reporting dates.
+
+No hours.
+
+No performance assessments.
+
+When multiple sprints are selected, consolidate the output into the same two sections.
+
+Use only eligible actual work entries.
+
+Do not invent achievements.
+
+Do not convert ongoing work into Completed.
+
+Blocked work must not be represented as Completed.
+
+The generated draft must never modify original work entries.
+
+---
+
+# 10. PERFORMANCE ARCHITECTURE
+
+Exceptional performance is a mandatory product requirement.
+
+Optimize for realistic datasets containing many projects, Members, months of work entries, sprints and reports.
+
+Do not optimize only for demo data.
+
+## 10.1 Frontend Performance
+
+Implement:
+
+- Lazy loading.
+- Code splitting.
+- Pagination.
+- Virtualized large tables where appropriate.
+- Debounced search.
+- Efficient filters.
+- Cached reusable data.
+- Optimized component state.
+- Avoid unnecessary React re-renders.
+- Optimized assets.
+- Responsive rendering.
+- Reusable loading components.
+
+Do not show blank screens while loading.
+
+## 10.2 Backend and Google Sheets Performance
+
+Google Sheets is the initial datastore.
+
+Design around its API quotas and performance constraints.
+
+Implement:
+
+- Batch reads.
+- Batch writes.
+- Efficient data access.
+- Avoid repeated full-sheet scans.
+- Pagination where applicable.
+- Configuration caching.
+- Reference-data caching.
+- Minimal API calls.
+- Safe retry and exponential backoff.
+- Concurrency protection.
+- Centralized report calculations.
+
+Do not make a full spreadsheet read for every small UI interaction.
+
+Keep the repository abstraction so PostgreSQL migration remains possible.
+
+## 10.3 Loading and Feedback
+
+Provide appropriate loading states for:
+
+- Initial application loading.
+- Authentication.
+- Project switching.
+- Work saving.
+- Work history.
+- Report generation.
+- Sprint generation.
+- Holiday imports.
+- Leave creation.
+- Summary generation.
+- Clipboard operations.
+- Spreadsheet provisioning.
+
+Use consistent skeletons, progress indicators, disabled states and error feedback.
+
+Avoid excessive spinners and unnecessary blocking overlays.
+
+Preserve user input after recoverable errors.
+
+Never show a success message before the backend confirms persistence.
+
+## 10.4 Performance Targets and Testing
+
+Define measurable performance targets based on the actual deployment environment and expected dataset.
+
+Measure:
+
+- Initial application load.
+- Dashboard response.
+- Project switching.
+- Work-history loading.
+- Report generation.
+- Sprint generation.
+- Holiday import.
+- Work-entry creation.
+- Weekly summary generation.
+
+Perform load testing with realistic larger datasets.
+
+Do not claim exceptional performance without measurements.
+
+---
+
+# 11. DATA MODEL AND MIGRATION
+
+Extend the existing Google Sheets architecture without losing historical records.
+
+Add or update records for:
+
+- Sprint lifecycle.
+- Sprint numbering.
+- Financial-year configuration.
+- Working calendar.
+- Holidays.
+- Bulk import history.
+- Individual leave.
+- Admin-created work.
+- Work Owner.
+- Created By.
+- Report preferences.
+- Sprint-based summary selection.
+- Calendar configuration versions.
+- Scheduler execution history.
+
+Use unique identifiers.
+
+Maintain referential integrity.
+
+Do not silently rewrite historical work dates or sprint associations.
+
+## 11.1 Historical Sprint Migration
+
+Before enabling automatic sprint generation:
+
+1. Inspect existing manually created sprints.
+2. Identify project associations.
+3. Identify original dates and names.
+4. Preserve existing sprint IDs.
+5. Preserve historical work-entry associations.
+6. Map historical work only when the mapping is unambiguous.
+7. Generate future automatic sprints without duplicates.
+8. Report records that cannot be mapped confidently.
+
+Never assign historical work to a newly generated sprint merely because its date falls within the new sprint's period.
+
+---
+
+# 12. AUDIT AND SECURITY
+
+Extend the existing audit system.
+
+Audit:
+
+- Sprint creation.
+- Automatic sprint transitions.
+- Sprint numbering changes.
+- Sprint naming changes.
+- Sprint pause and resume.
+- Sprint closure exceptions.
+- Holiday creation and modification.
+- Bulk holiday imports.
+- Leave creation.
+- Leave modification.
+- Leave deletion.
+- Admin-created work.
+- Work attribution changes.
+- Historical work corrections.
+- Report preference changes where relevant.
+- Summary generation where auditability is required.
+
+Each event should identify:
+
+- Actor ID.
+- Actor role.
+- Action.
+- Entity type.
+- Entity ID.
+- Project ID.
+- Previous and new values where relevant.
+- Timestamp.
+
+Protect sensitive leave information.
+
+Every API must independently validate authentication, global role, project authorization and action permission.
+
+Do not rely on frontend controls for authorization.
+
+---
+
+# 13. IMPLEMENTATION ORDER
+
+Implement the features in dependency order.
+
+## Phase 1 — Audit and Foundation
+
+- Inspect existing source.
+- Inspect Google Sheets architecture.
+- Inspect authentication and RBAC.
+- Identify migration risks.
+- Establish baseline performance.
+- Introduce shared date and timezone utilities.
+
+## Phase 2 — Shared Work Calendar Engine
+
+- Implement Monday–Friday calculations.
+- Implement timezone-aware date boundaries.
+- Implement financial-year calculations.
+- Implement holiday lookup.
+- Implement leave lookup.
+- Implement historical date resolution.
+- Integrate existing reports with the shared engine.
+
+## Phase 3 — Automated Sprint Engine
+
+- Implement automatic sprint creation.
+- Implement sprint numbering.
+- Implement configurable financial-year labels.
+- Implement lifecycle scheduling.
+- Implement pause and resume.
+- Implement idempotency.
+- Implement downtime recovery.
+- Migrate historical sprint data safely.
+
+## Phase 4 — Holiday and Leave Management
+
+- Implement holiday creation.
+- Implement CSV and XLSX imports.
+- Implement validation and preview.
+- Implement leave records.
+- Implement availability calendar.
+- Implement role-specific access.
+
+## Phase 5 — Flexible Work Logging
+
+- Remove mandatory daily completion.
+- Separate Work Date from Created At.
+- Implement backdated entries.
+- Implement Admin self-entry.
+- Implement Admin team-member entry.
+- Implement ownership and creator attribution.
+- Implement historical correction controls.
+
+## Phase 6 — Reports and Summary
+
+- Implement role-specific Progress / Work Reports.
+- Implement customizable columns.
+- Implement personal report preferences.
+- Implement sprint-based summary selection.
+- Implement editable summary text area.
+- Implement copy and regeneration behaviour.
+
+## Phase 7 — Performance and Production Hardening
+
+- Optimize frontend.
+- Optimize Google Sheets access.
+- Implement caching.
+- Implement pagination.
+- Implement loading states.
+- Perform concurrency testing.
+- Perform regression testing.
+- Perform authorization testing.
+- Perform end-to-end testing.
+- Measure performance.
+
+Do not skip foundational phases or build higher-level features on incomplete calendar or authorization logic.
+
+---
+
+# 14. MANDATORY ACCEPTANCE TESTS
+
+## Work Calendar
+
+- Monday–Friday is used consistently.
+- Saturday and Sunday are excluded from standard sprints.
+- Timezone conversion is correct.
+- Financial-year boundaries are correct.
+- Holidays and leave are reflected correctly.
+- Historical work dates remain unchanged.
+- All reporting modules use consistent calculations.
+
+## Sprint Engine
+
+- Sprint starts Monday at midnight.
+- Sprint closes Friday at 11:59 PM.
+- Next sprint starts the following Monday.
+- Naming increments correctly.
+- Financial-year transition works.
+- Naming configuration works.
+- Duplicate sprint creation is prevented.
+- Pause and resume work.
+- Scheduled closure remains authoritative.
+- Missed scheduler jobs are recovered.
+- Multiple project sprints remain isolated.
+
+## Holidays
+
+- Manual creation works.
+- Multi-day holidays work.
+- CSV import works.
+- XLSX import works.
+- Invalid records are identified.
+- Duplicate records are detected.
+- Preview works.
+- Import operations are audited.
+
+## Leave
+
+- Admin can add leave for authorized Members.
+- Super Admin has global visibility.
+- Full-day and half-day leave work.
+- Multi-day leave works.
+- Overlaps are detected.
+- Sensitive information is protected.
+- Leave appears correctly in availability reports.
+
+## Work Logging
+
+- Members can skip days.
+- Members can record missed work later.
+- Work Date differs from Created At.
+- Backdated entries are validated.
+- Multiple entries per day work.
+- Closed-sprint corrections are controlled.
+- Missing entries are not interpreted as confirmed absence.
+
+## Admin Work Entry
+
+- Admin can create work for themselves.
+- Admin can create work for authorized Members.
+- Work Owner is correct.
+- Created By is correct.
+- Member history reflects the entry.
+- Admin-created entries are auditable.
+- Unauthorized attribution is rejected.
+
+## Reports
+
+- All roles have their authorized report views.
+- Column visibility works.
+- Column ordering works.
+- Filtering and search work.
+- Pagination works.
+- Personal preferences persist.
+- Unauthorized fields are not exposed.
+- Report values are consistent.
+- No work-hour metrics exist.
+
+## Weekly Summary
+
+- Current sprint is selected by default.
+- Weekend defaults to the most recently closed sprint.
+- Historical sprint selection works.
+- Multiple sprint selection works.
+- Project authorization is enforced.
+- Generated content is editable.
+- Copy uses edited content.
+- Regeneration protects manual edits.
+- Exactly two sections appear.
+- No names, dates or hours appear.
+- No unsupported achievements are invented.
+
+## Performance and Reliability
+
+- Large tables remain responsive.
+- Project switching is efficient.
+- Loading states work.
+- No unnecessary full-sheet scans occur.
+- Failed operations preserve user input.
+- No false success notifications appear.
+- Scheduler recovery is reliable.
+- Concurrent operations do not create duplicates or data loss.
+
+---
+
+# 15. FINAL EXECUTION RULES
+
+1. Inspect the actual codebase before implementation.
+2. Preserve working functionality.
+3. Use the shared Work Calendar Engine for all date-related features.
+4. Use the backend as the authority for sprint scheduling.
+5. Never rely on browser timers for sprint transitions.
+6. Make all scheduler operations idempotent and recoverable.
+7. Maintain project-level data isolation.
+8. Maintain role-based authorization.
+9. Preserve historical work and sprint records.
+10. Keep work ownership separate from record creation.
+11. Allow flexible work logging without mandatory daily completion.
+12. Never infer absence from missing work records.
+13. Use actual persisted data for all reports.
+14. Preserve user edits in the weekly summary.
+15. Optimize Google Sheets access.
+16. Provide meaningful loading and error feedback.
+17. Do not introduce work-hour tracking, expected hours, automatic work carry-forward, EOD reminder emails or Azure DevOps ticket management.
+18. Do not use mock data to simulate production success.
+19. Do not declare features complete without testing.
+20. Do not claim 100% correctness or production readiness without measurable evidence.
+
+At completion, provide:
+
+- Updated architecture.
+- Shared Work Calendar Engine design.
+- Updated data model.
+- Migration strategy.
+- Sprint scheduler and recovery design.
+- Holiday and leave management.
+- Flexible work logging.
+- Admin attribution model.
+- Reporting functionality.
+- Weekly summary functionality.
+- Performance measurements.
+- Security test results.
+- Regression test results.
+- Deployment instructions.
+- Remaining limitations.
+
+## FINAL PRODUCT OBJECTIVE
+
+Deliver DayFlow as a secure, polished, highly responsive and reliable internal team work-management platform.
+
+It must provide automated Monday–Friday sprints, configurable sprint numbering, resilient scheduling, a shared Work Calendar Engine, holiday and leave management, flexible work logging, Admin-created work entries, customizable reports and editable sprint-based weekly updates.
+
+All modules must operate from consistent business rules, authoritative persisted data and backend-enforced authorization.
+
+The final product must be easy to use, maintainable, scalable and genuinely production-ready.

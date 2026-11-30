@@ -2,18 +2,29 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import {
+  DEFAULT_SPRINT_CONFIG,
+  normalizeSprintStatusValue,
+} from '../shared/workCalendar';
 import type {
   AuditLogEntry,
   DailySubmission,
+  HolidayImportRecord,
+  HolidayRecord,
+  LeaveRecord,
   Project,
   ProjectConfigurationVersion,
   ProjectInvitation,
   ProjectMembership,
+  SchedulerExecutionLog,
   Sprint,
+  SprintMigrationItem,
+  SprintMigrationReport,
   StoreData,
   SystemSettings,
   UserCredentialRecord,
   UserRecord,
+  UserReportPreference,
   UserSessionRecord,
   WorkEntry,
   WorkFieldConfigVersion,
@@ -36,6 +47,11 @@ const DEFAULT_SETTINGS: SystemSettings = {
   allowMemberEntryDeletion: true,
   minNoWorkReasonLength: 10,
   activeConfigVersion: 1,
+  calendarConfigVersion: 1,
+  memberMaxBackdateDays: 14,
+  allowAdminHistoricalCorrection: true,
+  allowProjectAdminHolidays: true,
+  sprintConfig: structuredClone(DEFAULT_SPRINT_CONFIG),
   authMode: 'email_only',
   requireAdminPassword: true,
 };
@@ -108,7 +124,7 @@ export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
       fieldType: 'dropdown',
       systemRole: 'sprint',
       required: false,
-      placeholder: 'Associate with an active or planned sprint (optional)',
+      placeholder: 'Associate with an active or scheduled sprint (optional)',
       helpText: 'Links this work entry to lightweight sprint tracking.',
       displayOrder: 5,
       active: true,
@@ -152,8 +168,8 @@ export function createDefaultFields(nowIso: string): WorkFieldDefinition[] {
       fieldType: 'long_text',
       systemRole: 'notes',
       required: false,
-      placeholder: 'Carry-forward context or review notes...',
-      helpText: 'Helps when continuing work across days.',
+      placeholder: 'Additional context or review notes...',
+      helpText: 'Helpful context for team progress tracking.',
       validation: { maxLength: 1000 },
       displayOrder: 8,
       active: true,
@@ -262,6 +278,12 @@ export function createInitialStore(): StoreData {
     workEntries: [],
     dailySubmissions: [],
     sprints: [],
+    holidays: [],
+    holidayImports: [],
+    leaves: [],
+    reportPreferences: [],
+    schedulerRuns: [],
+    sprintMigrations: [],
     workFieldDefinitions: fields,
     workFieldOptions: options,
     workFieldConfigurationVersions: [initialVersion],
@@ -299,8 +321,9 @@ export function nextEntityId(
   return `${prefix}-${String(next).padStart(padLength, '0')}`;
 }
 
-function normalizeStore(parsed: Partial<StoreData>): StoreData {
+export function normalizeStore(parsed: Partial<StoreData>): StoreData {
   const base = createInitialStore();
+  const rawSettings = parsed.systemSettings || ({} as Partial<SystemSettings>);
   return {
     users: Array.isArray(parsed.users) ? parsed.users : [],
     credentials:
@@ -328,7 +351,26 @@ function normalizeStore(parsed: Partial<StoreData>): StoreData {
     dailySubmissions: Array.isArray(parsed.dailySubmissions)
       ? parsed.dailySubmissions
       : [],
-    sprints: Array.isArray(parsed.sprints) ? parsed.sprints : [],
+    sprints: Array.isArray(parsed.sprints)
+      ? parsed.sprints.map((s) => ({
+          ...s,
+          status: normalizeSprintStatusValue(String(s.status)),
+        }))
+      : [],
+    holidays: Array.isArray(parsed.holidays) ? parsed.holidays : [],
+    holidayImports: Array.isArray(parsed.holidayImports)
+      ? parsed.holidayImports
+      : [],
+    leaves: Array.isArray(parsed.leaves) ? parsed.leaves : [],
+    reportPreferences: Array.isArray(parsed.reportPreferences)
+      ? parsed.reportPreferences
+      : [],
+    schedulerRuns: Array.isArray(parsed.schedulerRuns)
+      ? parsed.schedulerRuns
+      : [],
+    sprintMigrations: Array.isArray(parsed.sprintMigrations)
+      ? parsed.sprintMigrations
+      : [],
     workFieldDefinitions:
       Array.isArray(parsed.workFieldDefinitions) &&
       parsed.workFieldDefinitions.length > 0
@@ -346,17 +388,144 @@ function normalizeStore(parsed: Partial<StoreData>): StoreData {
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     systemSettings: {
       ...base.systemSettings,
-      ...(parsed.systemSettings || {}),
+      ...rawSettings,
+      sprintConfig: {
+        ...DEFAULT_SPRINT_CONFIG,
+        ...(rawSettings.sprintConfig || {}),
+      },
+      workingDays: [1, 2, 3, 4, 5],
     },
   };
 }
 
-function migrateLegacyStore(store: StoreData): boolean {
+export function performHistoricalSprintMigration(
+  store: StoreData,
+  actorEmail = 'SYSTEM'
+): SprintMigrationReport {
+  const nowIso = new Date().toISOString();
+  const items: SprintMigrationItem[] = [];
+  let preservedManualSprints = 0;
+  let preservedWorkLinks = 0;
+  let unmappedNotesCount = 0;
+  let unambiguousAutoLinkedCount = 0;
+
+  for (const s of store.sprints) {
+    const normalized = normalizeSprintStatusValue(String(s.status));
+    if (s.status !== normalized) {
+      s.status = normalized;
+    }
+    if (!s.isAutoGenerated) {
+      s.migratedFromManual = true;
+      preservedManualSprints += 1;
+    }
+    const linkedCount = store.workEntries.filter(
+      (w) => w.sprintId === s.sprintId && w.projectId === s.projectId
+    ).length;
+    preservedWorkLinks += linkedCount;
+
+    items.push({
+      sprintId: s.sprintId,
+      projectId: s.projectId,
+      name: s.name,
+      startDate: s.startDate,
+      endDate: s.endDate,
+      status: s.status,
+      linkedWorkCount: linkedCount,
+      note: s.isAutoGenerated
+        ? 'Automated Mon-Fri sprint preserved.'
+        : 'Manual historical sprint ID and associations preserved.',
+    });
+  }
+
+  // Only map unlinked work entries if there is exactly ONE matching manual sprint covering workDate
+  const manualSprints = store.sprints.filter(
+    (s) => !s.isAutoGenerated && s.status !== 'Archived'
+  );
+  for (const w of store.workEntries) {
+    if (w.sprintId) continue;
+    const candidates = manualSprints.filter(
+      (s) =>
+        s.projectId === w.projectId &&
+        w.workDate >= s.startDate &&
+        w.workDate <= s.endDate
+    );
+    if (candidates.length === 1) {
+      w.sprintId = candidates[0].sprintId;
+      unambiguousAutoLinkedCount += 1;
+    } else if (candidates.length > 1) {
+      unmappedNotesCount += 1;
+    }
+  }
+
+  const report: SprintMigrationReport = {
+    migrationId: nextEntityId(
+      store,
+      'sprint_migration',
+      'SMIG',
+      store.sprintMigrations.map((m) => m.migrationId)
+    ),
+    executedAt: nowIso,
+    totalInspected: store.sprints.length,
+    preservedManualSprints,
+    preservedWorkLinks,
+    unmappedNotesCount,
+    items,
+    unambiguousAutoLinkedCount,
+  };
+
+  store.sprintMigrations.unshift(report);
+  if (store.sprintMigrations.length > 50) {
+    store.sprintMigrations.length = 50;
+  }
+
+  store.auditLogs.unshift({
+    auditId: `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    actorId: 'SYSTEM',
+    actorEmail,
+    actorRole: 'SYSTEM',
+    action: 'HISTORICAL_SPRINT_MIGRATION',
+    entityType: 'SprintMigration',
+    entityId: report.migrationId,
+    newValue: {
+      totalInspected: report.totalInspected,
+      preservedManualSprints: report.preservedManualSprints,
+      preservedWorkLinks: report.preservedWorkLinks,
+      unambiguousAutoLinkedCount: report.unambiguousAutoLinkedCount,
+      unmappedNotesCount: report.unmappedNotesCount,
+    },
+    timestamp: nowIso,
+  });
+
+  return report;
+}
+
+export function migrateLegacyStore(store: StoreData): boolean {
   let changed = false;
   const nowIso = new Date().toISOString();
 
   if (store.systemSettings.companyName === 'WorkLedger') {
     store.systemSettings.companyName = 'DayFlow';
+    changed = true;
+  }
+
+  if (!store.systemSettings.sprintConfig) {
+    store.systemSettings.sprintConfig = structuredClone(DEFAULT_SPRINT_CONFIG);
+    changed = true;
+  }
+  if (store.systemSettings.memberMaxBackdateDays === undefined) {
+    store.systemSettings.memberMaxBackdateDays = 14;
+    changed = true;
+  }
+  if (store.systemSettings.allowAdminHistoricalCorrection === undefined) {
+    store.systemSettings.allowAdminHistoricalCorrection = true;
+    changed = true;
+  }
+  if (store.systemSettings.allowProjectAdminHolidays === undefined) {
+    store.systemSettings.allowProjectAdminHolidays = true;
+    changed = true;
+  }
+  if (store.systemSettings.calendarConfigVersion === undefined) {
+    store.systemSettings.calendarConfigVersion = 1;
     changed = true;
   }
 
@@ -382,6 +551,27 @@ function migrateLegacyStore(store: StoreData): boolean {
     if (firstAdmin) {
       firstAdmin.role = 'SUPER_ADMIN';
       firstAdmin.updatedAt = nowIso;
+      changed = true;
+    }
+  }
+
+  // Backfill createdByUserId / createdByRole / isAdminAttributed on legacy WorkEntries
+  const usersByEmail = new Map(
+    store.users.map((u) => [u.email.toLowerCase(), u])
+  );
+  const usersById = new Map(store.users.map((u) => [u.userId, u]));
+  for (const w of store.workEntries) {
+    if (!w.createdByUserId || !w.createdByRole) {
+      const creatorByEmail = w.createdBy
+        ? usersByEmail.get(w.createdBy.toLowerCase())
+        : undefined;
+      const owner = usersById.get(w.userId);
+      const resolved = creatorByEmail || owner;
+      w.createdByUserId = resolved ? resolved.userId : w.userId || 'SYSTEM';
+      w.createdByRole = resolved ? resolved.role : 'MEMBER';
+      w.isAdminAttributed = Boolean(
+        w.createdByUserId && w.userId && w.createdByUserId !== w.userId
+      );
       changed = true;
     }
   }
@@ -459,6 +649,15 @@ function migrateLegacyStore(store: StoreData): boolean {
     changed = true;
   }
 
+  // One-time historical sprint migration check when unmigrated manual sprints exist
+  const hasUnmigratedManualSprints = store.sprints.some(
+    (s) => !s.isAutoGenerated && s.migratedFromManual === undefined
+  );
+  if (hasUnmigratedManualSprints) {
+    performHistoricalSprintMigration(store, 'SYSTEM');
+    changed = true;
+  }
+
   return changed;
 }
 
@@ -487,7 +686,6 @@ export class SerializedStoreRepository implements IDataRepository {
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        // Migrate legacy filename if present
         const legacyPath = path.resolve(
           process.cwd(),
           '.data',
@@ -547,6 +745,7 @@ export class InMemoryStoreRepository implements IDataRepository {
 
   constructor(initial?: StoreData) {
     this.data = initial ? normalizeStore(initial) : createInitialStore();
+    migrateLegacyStore(this.data);
   }
 
   async read(): Promise<StoreData> {
@@ -643,6 +842,12 @@ export class FirestoreStoreRepository implements IDataRepository {
       entriesSnap,
       submissionsSnap,
       sprintsSnap,
+      holidaysSnap,
+      holidayImportsSnap,
+      leavesSnap,
+      reportPrefsSnap,
+      schedulerRunsSnap,
+      sprintMigrationsSnap,
       fieldsSnap,
       optionsSnap,
       fieldVersionsSnap,
@@ -660,6 +865,12 @@ export class FirestoreStoreRepository implements IDataRepository {
       this.db.collection('workEntries').get(),
       this.db.collection('dailySubmissions').get(),
       this.db.collection('sprints').get(),
+      this.db.collection('holidays').get(),
+      this.db.collection('holidayImports').get(),
+      this.db.collection('leaves').get(),
+      this.db.collection('reportPreferences').get(),
+      this.db.collection('schedulerRuns').get(),
+      this.db.collection('sprintMigrations').get(),
       this.db.collection('workFieldDefinitions').get(),
       this.db.collection('workFieldOptions').get(),
       this.db.collection('workFieldConfigurationVersions').get(),
@@ -667,7 +878,6 @@ export class FirestoreStoreRepository implements IDataRepository {
     ]);
 
     if (!settingsDoc.exists && usersSnap.empty && projectsSnap.empty) {
-      // First-time Firestore initialization (import local fallback store if one exists)
       let initial = createInitialStore();
       const candidatePaths = [
         path.resolve(process.cwd(), '.data', 'dayflow-store.json'),
@@ -733,6 +943,24 @@ export class FirestoreStoreRepository implements IDataRepository {
       sprints: sprintsSnap.docs
         .map((d) => d.data() as Sprint)
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      holidays: holidaysSnap.docs
+        .map((d) => d.data() as HolidayRecord)
+        .sort((a, b) => a.startDate.localeCompare(b.startDate)),
+      holidayImports: holidayImportsSnap.docs
+        .map((d) => d.data() as HolidayImportRecord)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      leaves: leavesSnap.docs
+        .map((d) => d.data() as LeaveRecord)
+        .sort((a, b) => b.startDate.localeCompare(a.startDate)),
+      reportPreferences: reportPrefsSnap.docs.map(
+        (d) => d.data() as UserReportPreference
+      ),
+      schedulerRuns: schedulerRunsSnap.docs
+        .map((d) => d.data() as SchedulerExecutionLog)
+        .sort((a, b) => b.executedAt.localeCompare(a.executedAt)),
+      sprintMigrations: sprintMigrationsSnap.docs
+        .map((d) => d.data() as SprintMigrationReport)
+        .sort((a, b) => b.executedAt.localeCompare(a.executedAt)),
       workFieldDefinitions: fieldsSnap.docs
         .map((d) => d.data() as WorkFieldDefinition)
         .sort((a, b) => a.displayOrder - b.displayOrder),
@@ -748,8 +976,9 @@ export class FirestoreStoreRepository implements IDataRepository {
     };
 
     const normalized = normalizeStore(parsed);
+    const snapshotBefore = structuredClone(normalized);
     if (migrateLegacyStore(normalized)) {
-      await this.commitDiff(parsed as StoreData, normalized);
+      await this.commitDiff(snapshotBefore, normalized);
     }
     this.cached = normalized;
     this.lastSyncAt = Date.now();
@@ -852,6 +1081,36 @@ export class FirestoreStoreRepository implements IDataRepository {
       'sprints',
       (prev?.sprints || []).map((s) => ({ id: s.sprintId, val: s })),
       next.sprints.map((s) => ({ id: s.sprintId, val: s }))
+    );
+    diffRecordMap(
+      'holidays',
+      (prev?.holidays || []).map((h) => ({ id: h.holidayId, val: h })),
+      next.holidays.map((h) => ({ id: h.holidayId, val: h }))
+    );
+    diffRecordMap(
+      'holidayImports',
+      (prev?.holidayImports || []).map((h) => ({ id: h.importId, val: h })),
+      next.holidayImports.map((h) => ({ id: h.importId, val: h }))
+    );
+    diffRecordMap(
+      'leaves',
+      (prev?.leaves || []).map((l) => ({ id: l.leaveId, val: l })),
+      next.leaves.map((l) => ({ id: l.leaveId, val: l }))
+    );
+    diffRecordMap(
+      'reportPreferences',
+      (prev?.reportPreferences || []).map((r) => ({ id: r.preferenceId, val: r })),
+      next.reportPreferences.map((r) => ({ id: r.preferenceId, val: r }))
+    );
+    diffRecordMap(
+      'schedulerRuns',
+      (prev?.schedulerRuns || []).map((r) => ({ id: r.runId, val: r })),
+      next.schedulerRuns.map((r) => ({ id: r.runId, val: r }))
+    );
+    diffRecordMap(
+      'sprintMigrations',
+      (prev?.sprintMigrations || []).map((m) => ({ id: m.migrationId, val: m })),
+      next.sprintMigrations.map((m) => ({ id: m.migrationId, val: m }))
     );
     diffRecordMap(
       'workFieldDefinitions',

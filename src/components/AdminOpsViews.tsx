@@ -1,15 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Clock,
+  Database,
   Edit3,
   ExternalLink,
   FolderKanban,
   History,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   Search,
   ShieldAlert,
   UserPlus,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   SPRINT_STATUSES,
@@ -19,15 +24,24 @@ import {
   type SprintStatus,
   type UserRecord,
   type UserRole,
+  type WorkEntry,
 } from '../types';
 import {
   apiRequest,
   formatUtcInTimezone,
   getEntryFieldsFromBootstrap,
   isHttpUrl,
+  pauseSprint,
+  resumeSprint,
+  runSprintMigrationReport,
+  runSprintScheduler,
   type BootstrapPayload,
 } from '../lib/api';
 import { ConfirmDialog } from './ConfirmDialog';
+import {
+  DynamicWorkForm,
+  type DynamicWorkSubmitExtra,
+} from './DynamicWorkForm';
 import { StatusText } from './StatusText';
 import { WeeklySummaryPanel } from './WeeklySummaryPanel';
 
@@ -151,7 +165,10 @@ export const AdminOverviewScreen: React.FC<AdminViewProps> = ({
   const activeSprints = useMemo(
     () =>
       scopedSprints.filter(
-        (s) => s.status === 'Active' || s.status === 'Planned'
+        (s) =>
+          s.status === 'Active' ||
+          s.status === 'Scheduled' ||
+          s.status === 'Paused'
       ),
     [scopedSprints]
   );
@@ -395,6 +412,7 @@ export const AdminOverviewScreen: React.FC<AdminViewProps> = ({
       <WeeklySummaryPanel
         todayInTz={data.todayInTz}
         projects={data.projects}
+        sprints={data.sprints}
         selectedProjectId={activeProjectId}
       />
 
@@ -529,6 +547,11 @@ export const AdminOverviewScreen: React.FC<AdminViewProps> = ({
                       </td>
                       <td className="px-4 py-3">
                         <StatusText status={row.submissionStatusToday} />
+                        {row.dayLabel && (
+                          <div className="mt-0.5 text-[11px] text-slate-500">
+                            {row.dayLabel}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -556,7 +579,7 @@ export const AdminOverviewScreen: React.FC<AdminViewProps> = ({
           </div>
           {activeSprints.length === 0 ? (
             <div className="p-6 text-sm text-slate-500">
-              No active or planned sprints in current project scope.
+              No active, paused, or scheduled sprints in current project scope.
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
@@ -706,8 +729,22 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
     workDate: string;
   } | null>(null);
   const [reopenReason, setReopenReason] = useState('');
+  const [showWorkForm, setShowWorkForm] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<WorkEntry | null>(null);
+  const [formBusy, setFormBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const canLogAnyWork = useMemo(
+    () =>
+      data.projects.some(
+        (p) =>
+          p.status === 'Active' &&
+          (data.currentUser.role === 'SUPER_ADMIN' || p.canManage)
+      ),
+    [data.projects, data.currentUser.role]
+  );
 
   const projectMap = useMemo(
     () => new Map(data.projects.map((p) => [p.projectId, p])),
@@ -842,17 +879,88 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
     }
   };
 
+  const handleSaveAttributedWork = async (
+    projectId: string,
+    fieldValues: Record<string, FieldValue>,
+    relatedWorkId?: string,
+    extra?: DynamicWorkSubmitExtra
+  ) => {
+    setFormBusy(true);
+    setFormError(null);
+    try {
+      const targetDate =
+        extra?.workDate || editingEntry?.workDate || dateFilter || data.todayInTz;
+      if (editingEntry) {
+        await apiRequest(`/api/work-entries/${editingEntry.workId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            projectId,
+            workDate: targetDate,
+            fieldValues,
+            relatedWorkId: relatedWorkId || undefined,
+            historicalCorrectionReason: extra?.historicalCorrectionReason,
+          }),
+        });
+        onToast('success', `Updated work entry ${editingEntry.workId}.`);
+      } else {
+        await apiRequest('/api/work-entries', {
+          method: 'POST',
+          body: JSON.stringify({
+            projectId,
+            workDate: targetDate,
+            fieldValues,
+            relatedWorkId: relatedWorkId || undefined,
+            targetUserId: extra?.targetUserId,
+            historicalCorrectionReason: extra?.historicalCorrectionReason,
+          }),
+        });
+        onToast(
+          'success',
+          extra?.targetUserId
+            ? `Logged work entry attributed to ${
+                userMap.get(extra.targetUserId)?.name || extra.targetUserId
+              }.`
+            : 'Logged work entry for yourself.'
+        );
+      }
+      setShowWorkForm(false);
+      setEditingEntry(null);
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to save work entry';
+      setFormError(msg);
+      onToast('error', msg);
+    } finally {
+      setFormBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
-      <div className="border-b border-slate-200 pb-5">
-        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-          Team Work & Submissions
-        </h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Filter team work across your administered projects by member, date,
-          sprint, category, status, or keyword, and reopen submitted days with an
-          audited reason.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+            Team Work & Submissions
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Log work for yourself or attribute entries for project members, filter across sprints and dates, edit entries, or reopen completed days.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          disabled={!canLogAnyWork}
+          onClick={() => {
+            setEditingEntry(null);
+            setFormError(null);
+            setShowWorkForm((prev) => !prev);
+          }}
+          className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <Plus className="h-4 w-4" />
+          <span>Add Work Entry</span>
+        </button>
       </div>
 
       {error && (
@@ -862,6 +970,45 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
         >
           {error}
         </div>
+      )}
+
+      {showWorkForm && (
+        <DynamicWorkForm
+          projects={data.projects}
+          initialProjectId={
+            editingEntry?.projectId ||
+            projectFilter ||
+            data.projects.find((p) => p.status === 'Active' && p.canManage)
+              ?.projectId ||
+            data.projects[0]?.projectId ||
+            ''
+          }
+          initialWorkDate={editingEntry?.workDate || dateFilter || data.todayInTz}
+          todayInTz={data.todayInTz}
+          projectConfigs={data.projectConfigs}
+          fallbackFields={data.workFieldDefinitions}
+          fallbackOptions={data.workFieldOptions}
+          sprints={data.sprints}
+          holidays={data.holidays}
+          currentUser={data.currentUser}
+          users={data.users}
+          projectMemberships={data.projectMemberships}
+          memberMaxBackdateDays={data.systemSettings.memberMaxBackdateDays}
+          allowAdminHistoricalCorrection={
+            data.systemSettings.allowAdminHistoricalCorrection
+          }
+          initialEntry={editingEntry}
+          relatedEntries={data.workEntries}
+          allowAttribution={!editingEntry}
+          busy={formBusy}
+          error={formError}
+          onSubmit={handleSaveAttributedWork}
+          onCancel={() => {
+            setShowWorkForm(false);
+            setEditingEntry(null);
+            setFormError(null);
+          }}
+        />
       )}
 
       {/* Filter Bar */}
@@ -1030,7 +1177,14 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
                         {proj?.name || entry.projectId}
                       </td>
                       <td className="px-4 py-3 text-xs font-medium text-slate-900 whitespace-nowrap">
-                        {member?.name || entry.userId}
+                        <div>{member?.name || entry.userId}</div>
+                        {(entry.isAdminAttributed ||
+                          (entry.createdByUserId &&
+                            entry.createdByUserId !== entry.userId)) && (
+                          <div className="mt-0.5 text-[11px] font-normal text-blue-700">
+                            Logged by Admin ({entry.createdBy})
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3 max-w-md space-y-1">
                         <div className="font-medium text-slate-900">
@@ -1039,6 +1193,11 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
                         <div className="text-xs text-slate-500">
                           {entry.category}
                         </div>
+                        {entry.historicalCorrectionReason && (
+                          <div className="text-[11px] text-amber-800">
+                            Historical correction: {entry.historicalCorrectionReason}
+                          </div>
+                        )}
                         <div className="space-y-0.5 text-xs text-slate-600">
                           {fields
                             .filter(
@@ -1093,6 +1252,23 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
                       </td>
                       <td className="px-4 py-3 space-y-1.5">
                         <StatusText status={sub?.status || 'Pending'} />
+                        {(proj?.canManage ||
+                          entry.userId === data.currentUser.userId) && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingEntry(entry);
+                                setFormError(null);
+                                setShowWorkForm(true);
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-blue-700 hover:underline whitespace-nowrap"
+                            >
+                              <Edit3 className="h-3 w-3" />
+                              <span>Edit Entry</span>
+                            </button>
+                          </div>
+                        )}
                         {sub?.status === 'Submitted' && proj?.canManage && (
                           <div>
                             <button
@@ -1307,10 +1483,18 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
   const [objective, setObjective] = useState('');
   const [startDate, setStartDate] = useState(data.todayInTz);
   const [endDate, setEndDate] = useState(data.todayInTz);
-  const [status, setStatus] = useState<SprintStatus>('Planned');
+  const [status, setStatus] = useState<SprintStatus>('Scheduled');
+
+  const [pauseTarget, setPauseTarget] = useState<SprintOverviewSummary | null>(
+    null
+  );
+  const [pauseReason, setPauseReason] = useState('');
+  const [autoBusy, setAutoBusy] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isSuperAdmin = data.currentUser.role === 'SUPER_ADMIN';
 
   const selectedSprint =
     visibleSprints.find((s) => s.sprintId === selectedSprintId) ||
@@ -1345,7 +1529,7 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
     setObjective('');
     setStartDate(data.todayInTz);
     setEndDate(data.todayInTz);
-    setStatus('Planned');
+    setStatus('Scheduled');
     setShowSprintForm(true);
     setError(null);
   };
@@ -1406,6 +1590,89 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
       onToast('error', msg);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleConfirmPause = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pauseTarget) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await pauseSprint(pauseTarget.sprintId, pauseReason.trim());
+      onToast(
+        'success',
+        `Paused sprint "${pauseTarget.name}". Friday boundary (${pauseTarget.endDate}) remains fixed.`
+      );
+      setPauseTarget(null);
+      setPauseReason('');
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to pause sprint';
+      setError(msg);
+      onToast('error', msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResumeSprint = async (sp: SprintOverviewSummary) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await resumeSprint(sp.sprintId);
+      onToast('success', `Resumed sprint "${sp.name}".`);
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to resume sprint';
+      setError(msg);
+      onToast('error', msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunScheduler = async () => {
+    setAutoBusy(true);
+    setError(null);
+    try {
+      const log = await runSprintScheduler();
+      onToast(
+        'success',
+        `Scheduler complete: ${log.closedSprintIds.length} closed, ${log.activatedSprintIds.length} activated, ${log.createdSprintIds.length} generated.`
+      );
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to run sprint scheduler';
+      setError(msg);
+      onToast('error', msg);
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
+  const handleRunMigration = async () => {
+    setAutoBusy(true);
+    setError(null);
+    try {
+      const report = await runSprintMigrationReport();
+      onToast(
+        'success',
+        `Migration verified ${report.totalInspected} sprints (${report.preservedManualSprints} manual preserved, ${report.preservedWorkLinks} work links verified).`
+      );
+      await onRefresh();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to run sprint migration audit';
+      setError(msg);
+      onToast('error', msg);
+    } finally {
+      setAutoBusy(false);
     }
   };
 
@@ -1666,6 +1933,20 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                         {projectMap.get(selectedSprint.projectId)?.name ||
                           selectedSprint.projectId}
                       </span>
+                      {selectedSprint.financialYear && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <span className="font-mono text-xs text-slate-500">
+                            FY {selectedSprint.financialYear}
+                          </span>
+                        </>
+                      )}
+                      <span className="text-slate-300">·</span>
+                      <span className="text-xs text-slate-500">
+                        {selectedSprint.isAutoGenerated
+                          ? 'Auto-Scheduled'
+                          : 'Manual'}
+                      </span>
                       <span className="text-slate-300">·</span>
                       <StatusText status={selectedSprint.status} />
                     </div>
@@ -1677,19 +1958,55 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                     </p>
                     <p className="mt-2 font-mono text-xs text-slate-500 tabular-nums">
                       Period: {selectedSprint.startDate} to{' '}
-                      {selectedSprint.endDate}
+                      {selectedSprint.endDate} (Closes Friday 23:59)
                     </p>
+                    {selectedSprint.status === 'Paused' &&
+                      selectedSprint.pauseReason && (
+                        <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900">
+                          <span className="font-semibold">Paused: </span>
+                          {selectedSprint.pauseReason}
+                        </div>
+                      )}
                   </div>
 
                   {projectMap.get(selectedSprint.projectId)?.canManage && (
-                    <button
-                      type="button"
-                      onClick={() => openEditForm(selectedSprint)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                      <span>Edit Sprint</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(selectedSprint.status === 'Active' ||
+                        selectedSprint.status === 'Scheduled') && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setPauseTarget(selectedSprint);
+                            setPauseReason('');
+                            setError(null);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60"
+                        >
+                          <Pause className="h-3.5 w-3.5" />
+                          <span>Pause Sprint</span>
+                        </button>
+                      )}
+                      {selectedSprint.status === 'Paused' && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleResumeSprint(selectedSprint)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900 hover:bg-emerald-100 disabled:opacity-60"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>Resume Sprint</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openEditForm(selectedSprint)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        <span>Edit Sprint</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1856,10 +2173,195 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {selectedSprint.pauseHistory &&
+                selectedSprint.pauseHistory.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-2.5">
+                    <h3 className="font-display text-xs font-semibold text-slate-700 uppercase tracking-wide">
+                      Pause / Resume History
+                    </h3>
+                    <div className="divide-y divide-slate-100 text-xs">
+                      {selectedSprint.pauseHistory.map((ev, idx) => (
+                        <div
+                          key={`${ev.timestamp}-${idx}`}
+                          className="py-2 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="text-slate-800">
+                            <span className="font-semibold">{ev.action}</span>
+                            {ev.reason ? ` — ${ev.reason}` : ''}
+                          </span>
+                          <span className="font-mono text-slate-500 tabular-nums">
+                            {ev.actorEmail} ·{' '}
+                            {formatUtcInTimezone(
+                              ev.timestamp,
+                              data.systemSettings.timezone
+                            )}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
             </>
           )}
         </div>
       </div>
+
+      {/* Super Admin Automation & Historical Migration Panel */}
+      {isSuperAdmin && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Weekly Sprint Automation & Legacy Reconciliation
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Automated Monday 00:00 generation, Friday 23:59 closing, downtime recovery, and non-destructive migration preserving existing Sprint IDs.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={autoBusy}
+                onClick={() => void handleRunScheduler()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+              >
+                <Zap className="h-3.5 w-3.5" />
+                <span>{autoBusy ? 'Running...' : 'Run Sprint Scheduler'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={autoBusy}
+                onClick={() => void handleRunMigration()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>Verify Legacy Sprints</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div>
+              <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                <Clock className="h-3.5 w-3.5 text-slate-400" />
+                <span>Recent Scheduler Executions</span>
+              </h3>
+              {data.schedulerRuns.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No scheduler executions recorded yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 text-xs">
+                  {data.schedulerRuns.slice(0, 5).map((run) => (
+                    <div
+                      key={run.runId}
+                      className="flex items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <div>
+                        <span className="font-mono font-medium text-slate-800">
+                          {run.trigger}
+                        </span>
+                        <span className="mx-1.5 text-slate-300">·</span>
+                        <span className="font-mono text-slate-500 tabular-nums">
+                          {run.businessDate}
+                        </span>
+                      </div>
+                      <span className="font-mono text-slate-600 tabular-nums">
+                        +{run.createdSprintIds.length} new ·{' '}
+                        {run.activatedSprintIds.length} active ·{' '}
+                        {run.closedSprintIds.length} closed
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                <Database className="h-3.5 w-3.5 text-slate-400" />
+                <span>Historical Sprint Migrations</span>
+              </h3>
+              {data.sprintMigrations.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No migration audits recorded yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 text-xs">
+                  {data.sprintMigrations.slice(0, 5).map((mig) => (
+                    <div
+                      key={mig.migrationId}
+                      className="flex items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <span className="font-mono text-slate-700">
+                        {mig.migrationId}
+                      </span>
+                      <span className="font-mono text-slate-600 tabular-nums">
+                        {mig.totalInspected} inspected ·{' '}
+                        {mig.preservedManualSprints} manual preserved ·{' '}
+                        {mig.preservedWorkLinks} work links
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Pause Sprint Modal */}
+      {pauseTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleConfirmPause}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+          >
+            <h3 className="font-display text-base font-semibold text-slate-900">
+              Pause Sprint ({pauseTarget.name})
+            </h3>
+            <p className="text-xs text-slate-600">
+              Pausing blocks new or edited entries for this sprint until resumed. Its Friday closing boundary (<span className="font-mono tabular-nums">{pauseTarget.endDate}</span>) stays unchanged.
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Reason for Pausing *
+              </label>
+              <textarea
+                required
+                minLength={3}
+                rows={3}
+                value={pauseReason}
+                onChange={(e) => setPauseReason(e.target.value)}
+                placeholder="e.g., Release freeze / Production hotfix window..."
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setPauseTarget(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="rounded-lg bg-amber-700 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-60"
+              >
+                {busy ? 'Pausing...' : 'Confirm Pause'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,5 +1,11 @@
 import { z } from 'zod';
 import {
+  getDateTimePartsInTimezone as sharedGetDateTimePartsInTimezone,
+  normalizeSprintStatusValue,
+} from '../shared/workCalendar';
+import {
+  HOLIDAY_TYPES,
+  LEAVE_TYPES,
   SPRINT_STATUSES,
   type FieldValue,
   type SemanticWorkStatus,
@@ -31,45 +37,12 @@ export function getDateTimePartsInTimezone(
   date: Date,
   timezone: string
 ): { dateStr: string; timeStr: string; weekday: number } {
-  try {
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      weekday: 'short',
-    });
-    const parts = formatter.formatToParts(date);
-    const map: Record<string, string> = {};
-    for (const p of parts) {
-      map[p.type] = p.value;
-    }
-    const hour = map.hour === '24' ? '00' : map.hour;
-    const weekdayMap: Record<string, number> = {
-      Sun: 0,
-      Mon: 1,
-      Tue: 2,
-      Wed: 3,
-      Thu: 4,
-      Fri: 5,
-      Sat: 6,
-    };
-    return {
-      dateStr: `${map.year}-${map.month}-${map.day}`,
-      timeStr: `${hour}:${map.minute}`,
-      weekday: weekdayMap[map.weekday] ?? date.getUTCDay(),
-    };
-  } catch {
-    const iso = date.toISOString();
-    return {
-      dateStr: iso.slice(0, 10),
-      timeStr: iso.slice(11, 16),
-      weekday: date.getUTCDay(),
-    };
-  }
+  const parts = sharedGetDateTimePartsInTimezone(date, timezone);
+  return {
+    dateStr: parts.dateStr,
+    timeStr: parts.timeStr,
+    weekday: parts.weekday,
+  };
 }
 
 export function isValidUrl(val: string): boolean {
@@ -117,7 +90,7 @@ export function validateDynamicFieldValues(
   for (const field of activeFields) {
     const raw = rawValues[field.fieldId];
 
-    // Special handling for sprint dropdown populated from Sprints table (scoped to projectId!)
+    // Special handling for sprint dropdown populated from Sprints table (scoped to projectId)
     if (field.systemRole === 'sprint') {
       const strVal = typeof raw === 'string' ? raw.trim() : '';
       if (field.required && !strVal) {
@@ -298,11 +271,15 @@ export const workEntryPayloadSchema = z.object({
   workDate: z.string().regex(dateRegex, 'Work date must be YYYY-MM-DD'),
   fieldValues: z.record(z.string(), z.unknown()),
   relatedWorkId: z.string().trim().optional(),
+  targetUserId: z.string().trim().optional(),
+  historicalCorrectionReason: z.string().trim().max(500).optional(),
 });
 
 export const workEntryPatchSchema = z.object({
+  workDate: z.string().regex(dateRegex, 'Work date must be YYYY-MM-DD').optional(),
   fieldValues: z.record(z.string(), z.unknown()),
   relatedWorkId: z.string().trim().optional().nullable(),
+  historicalCorrectionReason: z.string().trim().max(500).optional(),
 });
 
 export const completeDaySchema = z.object({
@@ -316,16 +293,139 @@ export const reopenDaySchema = z.object({
   reason: z.string().trim().min(5, 'Reopen reason must be at least 5 characters').max(500),
 });
 
+const sprintStatusInputSchema = z
+  .string()
+  .transform((val) => normalizeSprintStatusValue(val))
+  .refine((val) => (SPRINT_STATUSES as string[]).includes(val), {
+    message: 'Invalid sprint status',
+  });
+
 export const sprintCreateSchema = z.object({
   projectId: z.string().trim().min(1, 'Project selection is required'),
-  name: z.string().trim().min(3).max(120),
-  objective: z.string().trim().min(3).max(1000),
+  name: z.string().trim().min(2).max(120),
+  objective: z.string().trim().min(2).max(1000),
   startDate: z.string().regex(dateRegex),
   endDate: z.string().regex(dateRegex),
-  status: z.enum(SPRINT_STATUSES as [string, ...string[]]).default('Planned'),
+  status: sprintStatusInputSchema.default('Scheduled'),
+  sprintNumber: z.number().int().min(1).max(9999).optional(),
+  financialYear: z.string().trim().max(16).optional(),
 });
 
-export const sprintUpdateSchema = sprintCreateSchema.omit({ projectId: true }).partial();
+export const sprintUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  objective: z.string().trim().min(2).max(1000).optional(),
+  startDate: z.string().regex(dateRegex).optional(),
+  endDate: z.string().regex(dateRegex).optional(),
+  status: sprintStatusInputSchema.optional(),
+  sprintNumber: z.number().int().min(1).max(9999).optional(),
+  financialYear: z.string().trim().max(16).optional(),
+  reason: z.string().trim().max(500).optional(),
+});
+
+export const sprintPauseSchema = z.object({
+  reason: z.string().trim().max(500).optional().default(''),
+});
+
+export const holidayCreateSchema = z.object({
+  name: z.string().trim().min(2, 'Holiday name is required').max(160),
+  startDate: z.string().regex(dateRegex, 'Start date must be YYYY-MM-DD'),
+  endDate: z.string().regex(dateRegex, 'End date must be YYYY-MM-DD'),
+  description: z.string().trim().max(1000).optional().default(''),
+  holidayType: z
+    .enum(HOLIDAY_TYPES as [string, ...string[]])
+    .default('Public Holiday'),
+  scope: z.enum(['Global', 'Project']).default('Global'),
+  projectIds: z.array(z.string().trim().min(1)).optional().default([]),
+  recurringAnnually: z.boolean().optional().default(false),
+});
+
+export const holidayUpdateSchema = holidayCreateSchema.partial();
+
+export const holidayImportPreviewSchema = z.object({
+  fileName: z.string().trim().min(1).max(255).optional().default('holiday-import'),
+  fileType: z.enum(['csv', 'xlsx']),
+  contentBase64: z.string().min(1, 'File content is required'),
+});
+
+export const holidayImportConfirmSchema = z.object({
+  fileName: z.string().trim().min(1).max(255),
+  fileType: z.enum(['csv', 'xlsx']),
+  rows: z
+    .array(
+      z.object({
+        name: z.string().trim().min(2).max(160),
+        startDate: z.string().regex(dateRegex),
+        endDate: z.string().regex(dateRegex),
+        description: z.string().trim().max(1000).optional().default(''),
+        holidayType: z.enum(HOLIDAY_TYPES as [string, ...string[]]),
+        scope: z.enum(['Global', 'Project']),
+        projectIds: z.array(z.string().trim()).default([]),
+      })
+    )
+    .min(1, 'Select at least one valid row to import')
+    .max(500),
+});
+
+export const leaveCreateSchema = z.object({
+  userId: z.string().trim().min(1, 'Member selection is required'),
+  startDate: z.string().regex(dateRegex, 'Start date must be YYYY-MM-DD'),
+  endDate: z.string().regex(dateRegex, 'End date must be YYYY-MM-DD'),
+  leaveType: z.enum(LEAVE_TYPES as [string, ...string[]]).default('Annual Leave'),
+  durationType: z.enum(['Full Day', 'Half Day']).default('Full Day'),
+  halfDayPeriod: z.enum(['Morning', 'Afternoon']).optional(),
+  reason: z.string().trim().max(500).optional().default(''),
+});
+
+export const leaveUpdateSchema = z.object({
+  startDate: z.string().regex(dateRegex).optional(),
+  endDate: z.string().regex(dateRegex).optional(),
+  leaveType: z.enum(LEAVE_TYPES as [string, ...string[]]).optional(),
+  durationType: z.enum(['Full Day', 'Half Day']).optional(),
+  halfDayPeriod: z.enum(['Morning', 'Afternoon']).optional().nullable(),
+  reason: z.string().trim().max(500).optional(),
+  status: z.enum(['Recorded', 'Cancelled']).optional(),
+});
+
+export const reportPreferenceSchema = z.object({
+  columns: z
+    .array(
+      z.object({
+        columnId: z.enum([
+          'workDate',
+          'project',
+          'member',
+          'summary',
+          'details',
+          'category',
+          'status',
+          'sprint',
+          'adoReference',
+          'createdBy',
+          'createdAt',
+          'updatedAt',
+        ]),
+        visible: z.boolean(),
+        order: z.number().int().min(0).max(50),
+        width: z.number().int().min(80).max(600).optional(),
+      })
+    )
+    .min(1),
+  defaultFilters: z
+    .object({
+      projectId: z.string().optional(),
+      sprintId: z.string().optional(),
+      userId: z.string().optional(),
+      semanticStatus: z.enum(['completed', 'in_progress', 'blocked', '']).optional(),
+      category: z.string().optional(),
+      startDate: z.string().optional(),
+      endDate: z.string().optional(),
+      search: z.string().optional(),
+    })
+    .optional(),
+  sortBy: z.string().max(40).optional(),
+  sortDir: z.enum(['asc', 'desc']).optional(),
+  pageSize: z.number().int().min(10).max(100).optional(),
+});
 
 export const userCreateSchema = z.object({
   email: z.string().trim().email().transform((v) => v.toLowerCase()),
@@ -411,6 +511,16 @@ export const fieldOptionUpdateSchema = z.object({
   active: z.boolean().optional(),
 });
 
+export const sprintConfigUpdateSchema = z.object({
+  prefix: z.string().trim().min(1).max(40).optional(),
+  namingTemplate: z.string().trim().min(4).max(100).optional(),
+  startingNumber: z.number().int().min(1).max(9999).optional(),
+  fyStartMonth: z.number().int().min(1).max(12).optional(),
+  fyStartDay: z.number().int().min(1).max(28).optional(),
+  resetNumberingOnFyChange: z.boolean().optional(),
+  autoGenerateEnabled: z.boolean().optional(),
+});
+
 export const settingsUpdateSchema = z.object({
   companyName: z.string().trim().min(2).max(120).optional(),
   timezone: z.string().trim().min(2).max(80).optional(),
@@ -419,6 +529,10 @@ export const settingsUpdateSchema = z.object({
   blockPersonalDomains: z.boolean().optional(),
   allowMemberEntryDeletion: z.boolean().optional(),
   minNoWorkReasonLength: z.number().int().min(3).max(200).optional(),
+  memberMaxBackdateDays: z.number().int().min(0).max(365).optional(),
+  allowAdminHistoricalCorrection: z.boolean().optional(),
+  allowProjectAdminHolidays: z.boolean().optional(),
+  sprintConfig: sprintConfigUpdateSchema.optional(),
   authMode: z.enum(['email_only', 'password_required']).optional(),
   requireAdminPassword: z.boolean().optional(),
 });

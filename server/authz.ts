@@ -1,4 +1,5 @@
 import type {
+  HolidayScope,
   Project,
   ProjectMembership,
   ProjectRole,
@@ -144,6 +145,12 @@ export function getManageableProjectIds(
   return allowed;
 }
 
+export function getUserProjectIds(store: StoreData, userId: string): string[] {
+  return store.projectMemberships
+    .filter((m) => m.userId === userId && m.membershipStatus === 'Active')
+    .map((m) => m.projectId);
+}
+
 export function canAccessWorkEntry(
   store: StoreData,
   actor: UserRecord,
@@ -166,16 +173,77 @@ export function canModifyWorkEntry(
   return canManageProject(store, actor, entry.projectId);
 }
 
+export function canLogWorkForUser(
+  store: StoreData,
+  actor: UserRecord,
+  targetUserId: string,
+  projectId: string
+): boolean {
+  const target = store.users.find(
+    (u) => u.userId === targetUserId && u.status === 'Active'
+  );
+  if (!target) return false;
+
+  if (targetUserId === actor.userId) {
+    return canAccessProject(store, actor, projectId);
+  }
+
+  // Members can NEVER attribute work to another user
+  if (actor.role === 'MEMBER') return false;
+
+  // Must manage the project (or be SUPER_ADMIN)
+  if (!canManageProject(store, actor, projectId)) return false;
+
+  // Target user must have access to that project
+  return canAccessProject(store, target, projectId);
+}
+
+export function canManageHoliday(
+  store: StoreData,
+  actor: UserRecord,
+  scope: HolidayScope,
+  projectIds: string[]
+): boolean {
+  if (actor.role === 'SUPER_ADMIN') return true;
+  if (actor.role !== 'ADMIN') return false;
+  if (scope === 'Global') return false;
+  if (store.systemSettings.allowProjectAdminHolidays === false) return false;
+  if (projectIds.length === 0) return false;
+  const manageable = getManageableProjectIds(store, actor);
+  return projectIds.every((pid) => manageable.has(pid));
+}
+
+export function canManageLeaveForUser(
+  store: StoreData,
+  actor: UserRecord,
+  targetUserId: string
+): boolean {
+  if (actor.role === 'SUPER_ADMIN') return true;
+  if (actor.role !== 'ADMIN') return false;
+  if (targetUserId === actor.userId) return true;
+
+  const target = store.users.find((u) => u.userId === targetUserId);
+  if (!target || target.role === 'SUPER_ADMIN') return false;
+
+  const manageable = getManageableProjectIds(store, actor);
+  if (manageable.size === 0) return false;
+
+  return store.projectMemberships.some(
+    (m) =>
+      m.userId === targetUserId &&
+      m.membershipStatus === 'Active' &&
+      manageable.has(m.projectId)
+  );
+}
+
 export function assertNoRoleEscalation(
   actor: UserRecord,
   targetGlobalRole: UserRecord['role'],
   requestedProjectRole: ProjectRole
 ): string | null {
-  // Members cannot hold PROJECT_ADMIN permissions
   if (targetGlobalRole === 'MEMBER' && requestedProjectRole === 'PROJECT_ADMIN') {
     return 'Cannot assign Project Admin role to a Member account. Promote their global role to Admin first via a Super Admin.';
   }
-  // Only SUPER_ADMIN or ADMIN with project admin rights can assign PROJECT_ADMIN
   if (
     requestedProjectRole === 'PROJECT_ADMIN' &&
     actor.role !== 'SUPER_ADMIN' &&

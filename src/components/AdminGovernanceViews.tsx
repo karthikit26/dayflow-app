@@ -3,7 +3,6 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
-  Download,
   ExternalLink,
   FileSpreadsheet,
   GitBranch,
@@ -15,6 +14,7 @@ import {
   Sliders,
   X,
 } from 'lucide-react';
+import { DEFAULT_SPRINT_CONFIG } from '../../shared/workCalendar';
 import {
   FIELD_TYPE_LABELS,
   type AuthMode,
@@ -26,15 +26,14 @@ import {
 import {
   apiRequest,
   formatUtcInTimezone,
-  getWeekBounds,
 } from '../lib/api';
 import {
   getInMemoryAccessToken,
   reauthorizeWorkspaceScopes,
 } from '../lib/firebase';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ProgressReportsScreen } from './ProgressReportsView';
 import { StatusText } from './StatusText';
-import { WeeklySummaryPanel } from './WeeklySummaryPanel';
 import type { AdminViewProps } from './AdminOpsViews';
 
 const COMMON_TIMEZONES = [
@@ -46,6 +45,21 @@ const COMMON_TIMEZONES = [
   'Europe/Berlin',
   'Asia/Singapore',
   'Australia/Sydney',
+];
+
+const MONTH_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 1, label: 'January' },
+  { value: 2, label: 'February' },
+  { value: 3, label: 'March' },
+  { value: 4, label: 'April (Default FY)' },
+  { value: 5, label: 'May' },
+  { value: 6, label: 'June' },
+  { value: 7, label: 'July' },
+  { value: 8, label: 'August' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'October' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'December' },
 ];
 
 const WEEKDAY_LABELS: Array<{ day: number; label: string }> = [
@@ -1264,579 +1278,21 @@ export const AdminWorkConfigScreen: React.FC<
 };
 
 // =============================================================================
-// 6. REPORTS (Project-Scoped Reporting + Weekly Summary + CSV Export)
+// 6. REPORTS (Role-Scoped Paginated Progress Reports + Weekly Summary + CSV)
 // =============================================================================
-type ReportMode =
-  | 'daily'
-  | 'weekly'
-  | 'monthly'
-  | 'project'
-  | 'member'
-  | 'sprint'
-  | 'category'
-  | 'submissions';
-
 export const AdminReportsScreen: React.FC<AdminViewProps> = ({
   data,
   activeProjectId,
+  onRefresh,
   onToast,
 }) => {
-  const [reportMode, setReportMode] = useState<ReportMode>('weekly');
-  const [projectFilter, setProjectFilter] = useState(activeProjectId);
-  const [selectedDate, setSelectedDate] = useState(data.todayInTz);
-  const defaultWeek = getWeekBounds(data.todayInTz);
-  const [weekStart, setWeekStart] = useState(defaultWeek.weekStart);
-  const [weekEnd, setWeekEnd] = useState(defaultWeek.weekEnd);
-  const [monthFilter, setMonthFilter] = useState(data.todayInTz.slice(0, 7));
-
-  useEffect(() => {
-    setProjectFilter(activeProjectId);
-  }, [activeProjectId]);
-
-  const projectMap = useMemo(
-    () => new Map(data.projects.map((p) => [p.projectId, p])),
-    [data.projects]
-  );
-  const userMap = useMemo(
-    () => new Map(data.users.map((u) => [u.userId, u])),
-    [data.users]
-  );
-  const sprintMap = useMemo(
-    () => new Map(data.sprints.map((s) => [s.sprintId, s.name])),
-    [data.sprints]
-  );
-
-  const projectFilteredEntries = useMemo(() => {
-    return projectFilter
-      ? data.workEntries.filter((w) => w.projectId === projectFilter)
-      : data.workEntries;
-  }, [data.workEntries, projectFilter]);
-
-  const scopedEntries = useMemo(() => {
-    return projectFilteredEntries.filter((w) => {
-      if (reportMode === 'daily') return w.workDate === selectedDate;
-      if (reportMode === 'weekly')
-        return w.workDate >= weekStart && w.workDate <= weekEnd;
-      if (reportMode === 'monthly') return w.workDate.startsWith(monthFilter);
-      return true;
-    });
-  }, [
-    projectFilteredEntries,
-    reportMode,
-    selectedDate,
-    weekStart,
-    weekEnd,
-    monthFilter,
-  ]);
-
-  const memberSummary = useMemo(() => {
-    return data.users.map((u) => {
-      const entries = projectFilteredEntries.filter(
-        (w) => w.userId === u.userId
-      );
-      const subs = data.dailySubmissions.filter(
-        (s) => s.userId === u.userId && s.status === 'Submitted'
-      );
-      return {
-        userId: u.userId,
-        name: u.name,
-        email: u.email,
-        totalEntries: entries.length,
-        completed: entries.filter((e) => e.semanticStatus === 'completed').length,
-        inProgress: entries.filter((e) => e.semanticStatus === 'in_progress')
-          .length,
-        blocked: entries.filter((e) => e.semanticStatus === 'blocked').length,
-        submittedDays: subs.length,
-      };
-    });
-  }, [data.users, projectFilteredEntries, data.dailySubmissions]);
-
-  const categorySummary = useMemo(() => {
-    const map = new Map<
-      string,
-      { total: number; completed: number; inProgress: number; blocked: number }
-    >();
-    for (const w of projectFilteredEntries) {
-      const row = map.get(w.category) || {
-        total: 0,
-        completed: 0,
-        inProgress: 0,
-        blocked: 0,
-      };
-      row.total += 1;
-      if (w.semanticStatus === 'completed') row.completed += 1;
-      else if (w.semanticStatus === 'in_progress') row.inProgress += 1;
-      else if (w.semanticStatus === 'blocked') row.blocked += 1;
-      map.set(w.category, row);
-    }
-    return Array.from(map.entries()).map(([category, counts]) => ({
-      category,
-      ...counts,
-    }));
-  }, [projectFilteredEntries]);
-
-  const visibleSprints = useMemo(
-    () =>
-      projectFilter
-        ? data.sprints.filter((s) => s.projectId === projectFilter)
-        : data.sprints,
-    [data.sprints, projectFilter]
-  );
-
-  const visibleProjects = useMemo(
-    () =>
-      projectFilter
-        ? data.projects.filter((p) => p.projectId === projectFilter)
-        : data.projects,
-    [data.projects, projectFilter]
-  );
-
-  const exportCsv = () => {
-    const headers = [
-      'WorkId',
-      'WorkDate',
-      'Project',
-      'Member',
-      'Summary',
-      'Category',
-      'Status',
-      'Sprint',
-      'ADOReference',
-      'CreatedAtUTC',
-    ];
-    const escapeCell = (v: unknown) => {
-      const str = String(v ?? '');
-      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
-      return `"${safe.replace(/"/g, '""')}"`;
-    };
-
-    const rows = scopedEntries.map((w) => [
-      w.workId,
-      w.workDate,
-      projectMap.get(w.projectId)?.name || w.projectId,
-      userMap.get(w.userId)?.name || w.userId,
-      w.summary,
-      w.category,
-      w.status,
-      w.sprintId ? sprintMap.get(w.sprintId) || w.sprintId : '',
-      w.adoReference || '',
-      w.createdAt,
-    ]);
-
-    const csv = [
-      headers.map(escapeCell).join(','),
-      ...rows.map((r) => r.map(escapeCell).join(',')),
-    ].join('\n');
-
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dayflow-${reportMode}-report-${data.todayInTz}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    onToast('success', `Exported ${rows.length} records to CSV.`);
-  };
-
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
-        <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-            Reports & Exports
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Centralized activity reporting across daily, weekly, monthly,
-            project-wise, member, sprint, category, and submission views.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <select
-            aria-label="Filter report by project"
-            value={projectFilter}
-            onChange={(e) => setProjectFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
-          >
-            <option value="">All Authorized Projects</option>
-            {data.projects.map((p) => (
-              <option key={p.projectId} value={p.projectId}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={exportCsv}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Export CSV</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Prominent Weekly Team Update Panel */}
-      <WeeklySummaryPanel
-        todayInTz={data.todayInTz}
-        projects={data.projects}
-        selectedProjectId={projectFilter}
-      />
-
-      {/* Report Selector Tabs + Scoped Date Inputs */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['daily', 'Daily'],
-              ['weekly', 'Weekly'],
-              ['monthly', 'Monthly'],
-              ['project', 'Project-wise'],
-              ['member', 'Member-wise'],
-              ['sprint', 'Sprint-wise'],
-              ['category', 'Category-wise'],
-              ['submissions', 'Submission Completion'],
-            ] as Array<[ReportMode, string]>
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setReportMode(id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                reportMode === id
-                  ? 'bg-blue-700 text-white'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {reportMode === 'daily' && (
-            <input
-              type="date"
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-            />
-          )}
-          {reportMode === 'weekly' && (
-            <>
-              <input
-                type="date"
-                value={weekStart}
-                onChange={(e) => setWeekStart(e.target.value)}
-                className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-              />
-              <span className="text-slate-400">to</span>
-              <input
-                type="date"
-                value={weekEnd}
-                onChange={(e) => setWeekEnd(e.target.value)}
-                className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-              />
-            </>
-          )}
-          {reportMode === 'monthly' && (
-            <input
-              type="month"
-              value={monthFilter}
-              onChange={(e) => setMonthFilter(e.target.value)}
-              className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-mono"
-            />
-          )}
-        </div>
-      </div>
-
-      {/* Report Tables */}
-      {(reportMode === 'daily' ||
-        reportMode === 'weekly' ||
-        reportMode === 'monthly') && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <div className="border-b border-slate-200 px-5 py-3 text-xs font-medium text-slate-600">
-            {scopedEntries.length} work{' '}
-            {scopedEntries.length === 1 ? 'entry' : 'entries'} in selected range
-          </div>
-          {scopedEntries.length === 0 ? (
-            <div className="p-8 text-center text-sm text-slate-500">
-              No entries recorded in the selected date period.
-            </div>
-          ) : (
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5 font-medium">Date</th>
-                  <th className="px-4 py-2.5 font-medium">Project</th>
-                  <th className="px-4 py-2.5 font-medium">Member</th>
-                  <th className="px-4 py-2.5 font-medium">Summary</th>
-                  <th className="px-4 py-2.5 font-medium">Category</th>
-                  <th className="px-4 py-2.5 font-medium">Sprint</th>
-                  <th className="px-4 py-2.5 font-medium">Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {scopedEntries.map((w) => (
-                  <tr key={w.workId} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                      {w.workDate}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-medium text-slate-700 whitespace-nowrap">
-                      {projectMap.get(w.projectId)?.name || w.projectId}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-medium text-slate-900 whitespace-nowrap">
-                      {userMap.get(w.userId)?.name || w.userId}
-                    </td>
-                    <td className="px-4 py-3 text-sm text-slate-900">
-                      {w.summary}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                      {w.category}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
-                      {w.sprintId
-                        ? sprintMap.get(w.sprintId) || w.sprintId
-                        : '—'}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusText status={w.status} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-      )}
-
-      {reportMode === 'project' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-medium">Project</th>
-                <th className="px-4 py-3 font-medium">Owner</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Members</th>
-                <th className="px-4 py-3 font-medium">Entries</th>
-                <th className="px-4 py-3 font-medium">Completed</th>
-                <th className="px-4 py-3 font-medium">In Progress</th>
-                <th className="px-4 py-3 font-medium">Blocked</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {visibleProjects.map((p) => (
-                <tr key={p.projectId} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 font-medium text-slate-900">
-                    {p.name}
-                    <div className="font-mono text-[11px] font-normal text-slate-400">
-                      {p.projectId}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-700">
-                    {p.ownerName}
-                  </td>
-                  <td className="px-4 py-3">
-                    <StatusText status={p.status} />
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {p.adminCount + p.memberCount}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {p.totalEntries}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-700 tabular-nums">
-                    {p.completedEntries}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-amber-700 tabular-nums">
-                    {p.inProgressEntries}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-red-700 tabular-nums">
-                    {p.blockedEntries}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {reportMode === 'member' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-medium">Member</th>
-                <th className="px-4 py-3 font-medium">Total Entries</th>
-                <th className="px-4 py-3 font-medium">Completed</th>
-                <th className="px-4 py-3 font-medium">In Progress</th>
-                <th className="px-4 py-3 font-medium">Blocked</th>
-                <th className="px-4 py-3 font-medium">Submitted Days</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {memberSummary.map((row) => (
-                <tr key={row.userId} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 font-medium text-slate-900">
-                    {row.name}
-                    <div className="font-mono text-xs font-normal text-slate-400">
-                      {row.email}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {row.totalEntries}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-700 tabular-nums">
-                    {row.completed}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-amber-700 tabular-nums">
-                    {row.inProgress}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-red-700 tabular-nums">
-                    {row.blocked}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-700 tabular-nums">
-                    {row.submittedDays}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {reportMode === 'sprint' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-medium">Project</th>
-                <th className="px-4 py-3 font-medium">Sprint</th>
-                <th className="px-4 py-3 font-medium">Period</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Entries</th>
-                <th className="px-4 py-3 font-medium">Completed</th>
-                <th className="px-4 py-3 font-medium">In Progress</th>
-                <th className="px-4 py-3 font-medium">Blocked</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {visibleSprints.map((s) => (
-                <tr key={s.sprintId} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 text-xs font-medium text-slate-700">
-                    {projectMap.get(s.projectId)?.name || s.projectId}
-                  </td>
-                  <td className="px-4 py-3 font-medium text-slate-900">
-                    {s.name}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap">
-                    {s.startDate} to {s.endDate}
-                  </td>
-                  <td className="px-4 py-3">
-                    <StatusText status={s.status} />
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {s.totalEntries}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-700 tabular-nums">
-                    {s.completedCount}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-amber-700 tabular-nums">
-                    {s.inProgressCount}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-red-700 tabular-nums">
-                    {s.blockedCount}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {reportMode === 'category' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-medium">Category</th>
-                <th className="px-4 py-3 font-medium">Total Entries</th>
-                <th className="px-4 py-3 font-medium">Completed</th>
-                <th className="px-4 py-3 font-medium">In Progress</th>
-                <th className="px-4 py-3 font-medium">Blocked</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {categorySummary.map((row) => (
-                <tr key={row.category} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 font-medium text-slate-900">
-                    {row.category}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {row.total}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-emerald-700 tabular-nums">
-                    {row.completed}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-amber-700 tabular-nums">
-                    {row.inProgress}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-red-700 tabular-nums">
-                    {row.blocked}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-
-      {reportMode === 'submissions' && (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-3 font-medium">Work Date</th>
-                <th className="px-4 py-3 font-medium">Member</th>
-                <th className="px-4 py-3 font-medium">Entries</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Submitted At</th>
-                <th className="px-4 py-3 font-medium">Notes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {data.dailySubmissions.map((s) => (
-                <tr key={s.submissionId} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums">
-                    {s.workDate}
-                  </td>
-                  <td className="px-4 py-3 text-xs font-medium text-slate-900">
-                    {userMap.get(s.userId)?.name || s.userId}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs tabular-nums">
-                    {s.entryCount}
-                  </td>
-                  <td className="px-4 py-3">
-                    <StatusText status={s.status} />
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs text-slate-500">
-                    {formatUtcInTimezone(
-                      s.submittedAt,
-                      data.systemSettings.timezone
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">
-                    {s.noWorkReason || s.reopenReason || '—'}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
+    <ProgressReportsScreen
+      data={data}
+      activeProjectId={activeProjectId}
+      onRefresh={onRefresh}
+      onToast={onToast}
+    />
   );
 };
 
@@ -1998,7 +1454,7 @@ export const AdminAuditLogsScreen: React.FC<AdminViewProps> = ({
 };
 
 // =============================================================================
-// 8. SETTINGS (SUPER ADMIN ONLY: Global Policy & 13-Worksheet Google Sheets)
+// 8. SETTINGS (SUPER ADMIN ONLY: Global Policy, Sprint Config & 19-Tab Sheets)
 // =============================================================================
 export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
   data,
@@ -2007,13 +1463,15 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'general' | 'sheets'>('general');
 
+  const initialSprintCfg = {
+    ...DEFAULT_SPRINT_CONFIG,
+    ...(data.systemSettings.sprintConfig || {}),
+  };
+
   const [companyName, setCompanyName] = useState(
     data.systemSettings.companyName
   );
   const [timezone, setTimezone] = useState(data.systemSettings.timezone);
-  const [workingDays, setWorkingDays] = useState<number[]>(
-    data.systemSettings.workingDays
-  );
   const [allowedDomainsText, setAllowedDomainsText] = useState(
     data.systemSettings.allowedDomains.join(', ')
   );
@@ -2026,11 +1484,40 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
   const [minNoWorkReasonLength, setMinNoWorkReasonLength] = useState(
     String(data.systemSettings.minNoWorkReasonLength)
   );
+  const [memberMaxBackdateDays, setMemberMaxBackdateDays] = useState(
+    String(data.systemSettings.memberMaxBackdateDays ?? 30)
+  );
+  const [allowAdminHistoricalCorrection, setAllowAdminHistoricalCorrection] =
+    useState(data.systemSettings.allowAdminHistoricalCorrection ?? true);
+  const [allowProjectAdminHolidays, setAllowProjectAdminHolidays] = useState(
+    data.systemSettings.allowProjectAdminHolidays ?? true
+  );
   const [authMode, setAuthMode] = useState<AuthMode>(
     data.systemSettings.authMode || 'email_only'
   );
   const [requireAdminPassword, setRequireAdminPassword] = useState(
     data.systemSettings.requireAdminPassword ?? true
+  );
+
+  // Automated Weekly Sprint Policy State
+  const [sprintPrefix, setSprintPrefix] = useState(initialSprintCfg.prefix);
+  const [sprintTemplate, setSprintTemplate] = useState(
+    initialSprintCfg.namingTemplate
+  );
+  const [sprintStartingNumber, setSprintStartingNumber] = useState(
+    String(initialSprintCfg.startingNumber)
+  );
+  const [fyStartMonth, setFyStartMonth] = useState(
+    String(initialSprintCfg.fyStartMonth)
+  );
+  const [fyStartDay, setFyStartDay] = useState(
+    String(initialSprintCfg.fyStartDay)
+  );
+  const [resetNumberingOnFyChange, setResetNumberingOnFyChange] = useState(
+    initialSprintCfg.resetNumberingOnFyChange
+  );
+  const [autoGenerateEnabled, setAutoGenerateEnabled] = useState(
+    initialSprintCfg.autoGenerateEnabled
   );
 
   // Google Sheets State
@@ -2047,18 +1534,8 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const toggleWorkingDay = (day: number) => {
-    setWorkingDays((prev) =>
-      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
-    );
-  };
-
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (workingDays.length === 0) {
-      setError('Select at least one working day.');
-      return;
-    }
     setBusy(true);
     setError(null);
     try {
@@ -2072,11 +1549,27 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         body: JSON.stringify({
           companyName: companyName.trim(),
           timezone: timezone.trim(),
-          workingDays,
+          workingDays: [1, 2, 3, 4, 5],
           allowedDomains,
           blockPersonalDomains,
           allowMemberEntryDeletion,
           minNoWorkReasonLength: Number(minNoWorkReasonLength) || 10,
+          memberMaxBackdateDays: Math.max(
+            0,
+            Math.min(365, Number(memberMaxBackdateDays) || 0)
+          ),
+          allowAdminHistoricalCorrection,
+          allowProjectAdminHolidays,
+          sprintConfig: {
+            prefix: sprintPrefix.trim() || 'Sprint',
+            namingTemplate:
+              sprintTemplate.trim() || '{prefix} {number} (FY {fy})',
+            startingNumber: Math.max(1, Number(sprintStartingNumber) || 1),
+            fyStartMonth: Math.max(1, Math.min(12, Number(fyStartMonth) || 4)),
+            fyStartDay: Math.max(1, Math.min(28, Number(fyStartDay) || 1)),
+            resetNumberingOnFyChange,
+            autoGenerateEnabled,
+          },
           authMode,
           requireAdminPassword,
         }),
@@ -2126,7 +1619,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         });
         onToast(
           'success',
-          `Created 13-worksheet Google Sheet (${res.spreadsheetId}) and synced ${res.updatedCells} cells.`
+          `Created 19-worksheet Google Sheet (${res.spreadsheetId}) and synced ${res.updatedCells} cells.`
         );
       } else if (confirmAction === 'link-sheet') {
         await apiRequest('/api/sheets/link', {
@@ -2135,7 +1628,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         });
         onToast(
           'success',
-          `Linked spreadsheet ${linkSpreadsheetId.trim()}. Use Sync All 13 Worksheets Now to populate.`
+          `Linked spreadsheet ${linkSpreadsheetId.trim()}. Use Sync All 19 Worksheets Now to populate.`
         );
       } else if (confirmAction === 'sync-sheet') {
         const res = await apiRequest<{ updatedCells: number }>(
@@ -2144,7 +1637,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         );
         onToast(
           'success',
-          `Synchronized all 13 worksheets to Google Sheets (${res.updatedCells} cells updated).`
+          `Synchronized all 19 worksheets to Google Sheets (${res.updatedCells} cells updated).`
         );
       }
       setConfirmAction(null);
@@ -2167,8 +1660,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
           Global Settings
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Configure company defaults, approved email domains, daily submission
-          rules, and Google Sheets 13-worksheet persistence.
+          Configure company defaults, Mon–Fri calendar & financial year rules, sprint automation policy, and Google Sheets 19-worksheet persistence.
         </p>
       </div>
 
@@ -2184,7 +1676,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
           }`}
         >
           <Sliders className="h-3.5 w-3.5" />
-          <span>Workspace & Policy</span>
+          <span>Workspace, Calendar & Sprint Policy</span>
         </button>
 
         <button
@@ -2197,7 +1689,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
           }`}
         >
           <FileSpreadsheet className="h-3.5 w-3.5" />
-          <span>Google Sheets Datastore (13 Tabs)</span>
+          <span>Google Sheets Datastore (19 Tabs)</span>
         </button>
       </div>
 
@@ -2214,7 +1706,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
       {subTab === 'general' && (
         <form
           onSubmit={handleSaveSettings}
-          className="max-w-3xl rounded-xl border border-slate-200 bg-white p-6 shadow-xs space-y-5"
+          className="max-w-3xl rounded-xl border border-slate-200 bg-white p-6 shadow-xs space-y-6"
         >
           <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
             <div>
@@ -2251,26 +1743,29 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
               </select>
             </div>
 
-            <div className="sm:col-span-2">
-              <span className="block text-xs font-medium text-slate-700">
-                Standard Working Days
-              </span>
-              <div className="mt-2 flex flex-wrap gap-2">
+            <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800">
+                  Standard Work Calendar Policy
+                </span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  Fixed Mon–Fri Work Week · Sat/Sun Non-Working
+                </span>
+              </div>
+              <div className="mt-2.5 flex flex-wrap gap-2">
                 {WEEKDAY_LABELS.map(({ day, label }) => {
-                  const active = workingDays.includes(day);
+                  const working = day >= 1 && day <= 5;
                   return (
-                    <button
+                    <span
                       key={day}
-                      type="button"
-                      onClick={() => toggleWorkingDay(day)}
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                        active
-                          ? 'border-blue-700 bg-blue-50 text-blue-800'
-                          : 'border-slate-300 bg-white text-slate-600'
+                      className={`rounded-md border px-3 py-1 text-xs font-medium ${
+                        working
+                          ? 'border-blue-300 bg-blue-50 text-blue-800'
+                          : 'border-slate-200 bg-white text-slate-400'
                       }`}
                     >
                       {label}
-                    </button>
+                    </span>
                   );
                 })}
               </div>
@@ -2288,14 +1783,13 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
                 className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
               />
               <p className="mt-1 text-xs text-slate-500">
-                Leave empty to allow pre-invited users or company domains based
-                on personal-domain policy.
+                Leave empty to allow pre-invited users or company domains based on personal-domain policy.
               </p>
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700">
-                Minimum No-Work Reason Length (characters)
+                Minimum No-Work Note Length (characters)
               </label>
               <input
                 type="number"
@@ -2307,41 +1801,123 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
               />
             </div>
 
-            <div className="sm:col-span-2 space-y-4 border-t border-slate-100 pt-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Member Backdate Window (Days)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={365}
+                value={memberMaxBackdateDays}
+                onChange={(e) => setMemberMaxBackdateDays(e.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+              />
+              <p className="mt-1 text-xs text-slate-500">
+                Maximum days in the past that Members can self-log entries.
+              </p>
+            </div>
+          </div>
+
+          {/* Automated Weekly Sprint & Financial Year Configuration */}
+          <div className="space-y-4 border-t border-slate-200 pt-5">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Automated Weekly Sprint & Financial Year Policy
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Weekly sprints start Monday 00:00 and close Friday 23:59 in the workspace timezone.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div>
                 <label className="block text-xs font-medium text-slate-700">
-                  Workspace Sign-In Policy
+                  Sprint Prefix
                 </label>
-                <select
-                  value={authMode}
-                  onChange={(e) => setAuthMode(e.target.value as AuthMode)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                >
-                  <option value="email_only">
-                    Email-Only Instant Sign-In (Pre-added members enter email once)
-                  </option>
-                  <option value="password_required">
-                    Password Required for All Users
-                  </option>
-                </select>
-                <p className="mt-1 text-xs text-slate-500">
-                  Signed-in sessions stay logged in on the user&apos;s browser until they click Sign Out. Individual users who configure a password in Profile always verify their password.
-                </p>
+                <input
+                  type="text"
+                  required
+                  value={sprintPrefix}
+                  onChange={(e) => setSprintPrefix(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
               </div>
 
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Naming Template
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={sprintTemplate}
+                  onChange={(e) => setSprintTemplate(e.target.value)}
+                  placeholder="{prefix} {number} (FY {fy})"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Starting Sprint Number
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={9999}
+                  value={sprintStartingNumber}
+                  onChange={(e) => setSprintStartingNumber(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Financial Year Start Month
+                </label>
+                <select
+                  value={fyStartMonth}
+                  onChange={(e) => setFyStartMonth(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  {MONTH_OPTIONS.map((m) => (
+                    <option key={m.value} value={String(m.value)}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  FY Start Day (1–28)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={28}
+                  value={fyStartDay}
+                  onChange={(e) => setFyStartDay(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3">
               <label className="flex items-start gap-2.5 text-sm text-slate-800">
                 <input
                   type="checkbox"
-                  checked={requireAdminPassword}
-                  onChange={(e) => setRequireAdminPassword(e.target.checked)}
+                  checked={autoGenerateEnabled}
+                  onChange={(e) => setAutoGenerateEnabled(e.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
                 />
                 <span>
                   <span className="font-medium">
-                    Require password for Admin &amp; Super Admin accounts
+                    Enable automated weekly Mon–Fri sprint creation & Friday closure
                   </span>
                   <span className="block text-xs text-slate-500">
-                    Recommended safeguard when Email-Only sign-in is enabled for team members.
+                    Runs continuously in the background with downtime recovery on server startup.
                   </span>
                 </span>
               </label>
@@ -2349,40 +1925,131 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
               <label className="flex items-start gap-2.5 text-sm text-slate-800">
                 <input
                   type="checkbox"
-                  checked={blockPersonalDomains}
-                  onChange={(e) => setBlockPersonalDomains(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
-                />
-                <span>
-                  <span className="font-medium">
-                    Block uninvited personal email domains
-                  </span>
-                  <span className="block text-xs text-slate-500">
-                    Rejects @gmail.com / @yahoo.com sign-ins unless explicitly
-                    added as a user or holding a pending project invitation.
-                  </span>
-                </span>
-              </label>
-
-              <label className="flex items-start gap-2.5 text-sm text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={allowMemberEntryDeletion}
+                  checked={resetNumberingOnFyChange}
                   onChange={(e) =>
-                    setAllowMemberEntryDeletion(e.target.checked)
+                    setResetNumberingOnFyChange(e.target.checked)
                   }
                   className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
                 />
                 <span>
                   <span className="font-medium">
-                    Allow Members to delete their own unlocked work entries
-                  </span>
-                  <span className="block text-xs text-slate-500">
-                    Only applies before Complete Day locks the date.
+                    Reset sprint numbering back to starting number on new Financial Year
                   </span>
                 </span>
               </label>
             </div>
+          </div>
+
+          <div className="space-y-4 border-t border-slate-200 pt-5">
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Workspace Sign-In Policy
+              </label>
+              <select
+                value={authMode}
+                onChange={(e) => setAuthMode(e.target.value as AuthMode)}
+                className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="email_only">
+                  Email-Only Instant Sign-In (Pre-added members enter email once)
+                </option>
+                <option value="password_required">
+                  Password Required for All Users
+                </option>
+              </select>
+              <p className="mt-1 text-xs text-slate-500">
+                Signed-in sessions stay logged in on the user&apos;s browser until they click Sign Out. Individual users who configure a password in Profile always verify their password.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={requireAdminPassword}
+                onChange={(e) => setRequireAdminPassword(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+              />
+              <span>
+                <span className="font-medium">
+                  Require password for Admin &amp; Super Admin accounts
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Recommended safeguard when Email-Only sign-in is enabled for team members.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={allowAdminHistoricalCorrection}
+                onChange={(e) =>
+                  setAllowAdminHistoricalCorrection(e.target.checked)
+                }
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+              />
+              <span>
+                <span className="font-medium">
+                  Allow Project Admin / Super Admin historical corrections in Closed sprints
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Requires an audited correction reason recorded on the entry.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={allowProjectAdminHolidays}
+                onChange={(e) => setAllowProjectAdminHolidays(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+              />
+              <span>
+                <span className="font-medium">
+                  Allow Project Admins to manage project-scoped holidays
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Global company holidays remain Super Admin only.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={blockPersonalDomains}
+                onChange={(e) => setBlockPersonalDomains(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+              />
+              <span>
+                <span className="font-medium">
+                  Block uninvited personal email domains
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Rejects @gmail.com / @yahoo.com sign-ins unless explicitly added as a user or holding a pending project invitation.
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                checked={allowMemberEntryDeletion}
+                onChange={(e) =>
+                  setAllowMemberEntryDeletion(e.target.checked)
+                }
+                className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-700"
+              />
+              <span>
+                <span className="font-medium">
+                  Allow Members to delete their own work entries
+                </span>
+                <span className="block text-xs text-slate-500">
+                  Subject to active sprint state and backdate limits.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div className="flex justify-end border-t border-slate-100 pt-4">
@@ -2397,21 +2064,17 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         </form>
       )}
 
-      {/* SUBTAB 2: GOOGLE SHEETS 13-WORKSHEET DATASTORE */}
+      {/* SUBTAB 2: GOOGLE SHEETS 19-WORKSHEET DATASTORE */}
       {subTab === 'sheets' && (
         <div className="max-w-3xl space-y-6">
           <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h2 className="font-display text-base font-semibold text-slate-900">
-                  Google Sheets 13-Worksheet Sync
+                  Google Sheets 19-Worksheet Sync
                 </h2>
                 <p className="mt-1 text-xs text-slate-600">
-                  Synchronizes Users, Projects, ProjectMemberships,
-                  ProjectInvitations, ProjectConfigurationVersions, WorkEntries,
-                  DailySubmissions, Sprints, WorkFieldDefinitions,
-                  WorkFieldOptions, WorkFieldConfigurationVersions, AuditLogs,
-                  and SystemSettings.
+                  Synchronizes Users, Projects, ProjectMemberships, ProjectInvitations, ProjectConfigurationVersions, WorkEntries, DailySubmissions, Sprints, Holidays, HolidayImports, Leaves, ReportPreferences, SchedulerRuns, SprintMigrations, WorkFieldDefinitions, WorkFieldOptions, WorkFieldConfigurationVersions, AuditLogs, and SystemSettings.
                 </p>
               </div>
               <button
@@ -2463,14 +2126,13 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Sync All 13 Worksheets Now</span>
+                    <span>Sync All 19 Worksheets Now</span>
                   </button>
                 </div>
               </div>
             ) : (
               <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                No Google Sheet is linked yet. Create a new formatted DayFlow
-                spreadsheet or link an existing Spreadsheet ID below.
+                No Google Sheet is linked yet. Create a new formatted DayFlow spreadsheet or link an existing Spreadsheet ID below.
               </p>
             )}
 
@@ -2491,7 +2153,7 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
                   onClick={() => setConfirmAction('create-sheet')}
                   className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
                 >
-                  Create & Populate 13-Sheet Workbook
+                  Create & Populate 19-Sheet Workbook
                 </button>
               </div>
 
@@ -2532,10 +2194,10 @@ export const AdminSettingsScreen: React.FC<AdminViewProps> = ({
         }
         description={
           confirmAction === 'create-sheet'
-            ? `This will create "${sheetTitle}" in your Google Drive with all 13 DayFlow worksheets and write the current records.`
+            ? `This will create "${sheetTitle}" in your Google Drive with all 19 DayFlow worksheets and write the current records.`
             : confirmAction === 'link-sheet'
             ? `This will link spreadsheet ID "${linkSpreadsheetId}" as the DayFlow sync target.`
-            : 'This will overwrite and synchronize all 13 worksheets in the linked Google Spreadsheet with the current DayFlow state.'
+            : 'This will overwrite and synchronize all 19 worksheets in the linked Google Spreadsheet with the current DayFlow state.'
         }
         confirmLabel={
           confirmAction === 'create-sheet'

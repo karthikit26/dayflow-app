@@ -1,7 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
 import {
   BarChart3,
   Briefcase,
+  CalendarDays,
   ClipboardList,
   Command,
   Eye,
@@ -40,20 +48,76 @@ import {
   TeamOverviewScreen,
   type MemberTab,
 } from './components/MemberViews';
-import { ProjectsScreen } from './components/ProjectWorkspaceViews';
-import {
-  AdminOverviewScreen,
-  AdminSprintOverviewScreen,
-  AdminTeamWorkScreen,
-  AdminUsersScreen,
-} from './components/AdminOpsViews';
-import {
-  AdminAuditLogsScreen,
-  AdminReportsScreen,
-  AdminSettingsScreen,
-  AdminWorkConfigScreen,
-} from './components/AdminGovernanceViews';
 import { ToastViewport, type ToastItem } from './components/Toast';
+
+const ProjectsScreen = lazy(() =>
+  import('./components/ProjectWorkspaceViews').then((m) => ({
+    default: m.ProjectsScreen,
+  }))
+);
+const AdminOverviewScreen = lazy(() =>
+  import('./components/AdminOpsViews').then((m) => ({
+    default: m.AdminOverviewScreen,
+  }))
+);
+const AdminSprintOverviewScreen = lazy(() =>
+  import('./components/AdminOpsViews').then((m) => ({
+    default: m.AdminSprintOverviewScreen,
+  }))
+);
+const AdminTeamWorkScreen = lazy(() =>
+  import('./components/AdminOpsViews').then((m) => ({
+    default: m.AdminTeamWorkScreen,
+  }))
+);
+const AdminUsersScreen = lazy(() =>
+  import('./components/AdminOpsViews').then((m) => ({
+    default: m.AdminUsersScreen,
+  }))
+);
+const AdminAuditLogsScreen = lazy(() =>
+  import('./components/AdminGovernanceViews').then((m) => ({
+    default: m.AdminAuditLogsScreen,
+  }))
+);
+const AdminReportsScreen = lazy(() =>
+  import('./components/AdminGovernanceViews').then((m) => ({
+    default: m.AdminReportsScreen,
+  }))
+);
+const AdminSettingsScreen = lazy(() =>
+  import('./components/AdminGovernanceViews').then((m) => ({
+    default: m.AdminSettingsScreen,
+  }))
+);
+const AdminWorkConfigScreen = lazy(() =>
+  import('./components/AdminGovernanceViews').then((m) => ({
+    default: m.AdminWorkConfigScreen,
+  }))
+);
+const CalendarHolidaysLeavesScreen = lazy(() =>
+  import('./components/CalendarHolidaysLeavesViews').then((m) => ({
+    default: m.CalendarHolidaysLeavesScreen,
+  }))
+);
+const ProgressReportsScreen = lazy(() =>
+  import('./components/ProgressReportsView').then((m) => ({
+    default: m.ProgressReportsScreen,
+  }))
+);
+
+const ViewSkeleton: React.FC = () => (
+  <div className="space-y-4 animate-pulse" aria-busy="true">
+    <div className="h-8 w-56 rounded-lg bg-slate-200" />
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-4">
+      <div className="h-24 rounded-xl bg-slate-200" />
+      <div className="h-24 rounded-xl bg-slate-200" />
+      <div className="h-24 rounded-xl bg-slate-200" />
+      <div className="h-24 rounded-xl bg-slate-200" />
+    </div>
+    <div className="h-64 rounded-xl bg-slate-200" />
+  </div>
+);
 
 type AdminTab =
   | 'overview'
@@ -61,6 +125,7 @@ type AdminTab =
   | 'users'
   | 'team-work'
   | 'sprint-overview'
+  | 'calendar'
   | 'reports'
   | 'work-config'
   | 'audit-logs'
@@ -74,6 +139,9 @@ const SUPER_ADMIN_NAV: Array<{
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'projects', label: 'Projects', icon: Briefcase },
   { id: 'users', label: 'Users', icon: Users },
+  { id: 'team-work', label: 'Team Work', icon: ClipboardList },
+  { id: 'sprint-overview', label: 'Sprint Overview', icon: FolderKanban },
+  { id: 'calendar', label: 'Calendar & Leave', icon: CalendarDays },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
   { id: 'work-config', label: 'Work Configuration', icon: Sliders },
   { id: 'audit-logs', label: 'Audit Logs', icon: ShieldCheck },
@@ -90,6 +158,7 @@ const ADMIN_NAV: Array<{
   { id: 'users', label: 'Team Members', icon: Users },
   { id: 'team-work', label: 'Team Work', icon: ClipboardList },
   { id: 'sprint-overview', label: 'Sprint Overview', icon: FolderKanban },
+  { id: 'calendar', label: 'Calendar & Leave', icon: CalendarDays },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
   { id: 'work-config', label: 'Work Configuration', icon: Sliders },
 ];
@@ -102,6 +171,8 @@ const MEMBER_NAV: Array<{
   { id: 'my-work', label: 'My Work', icon: ClipboardList },
   { id: 'my-projects', label: 'My Projects', icon: Briefcase },
   { id: 'my-history', label: 'My History', icon: History },
+  { id: 'calendar', label: 'Calendar & Leave', icon: CalendarDays },
+  { id: 'reports', label: 'Reports', icon: BarChart3 },
   { id: 'team-overview', label: 'Team Overview', icon: Users },
   { id: 'profile', label: 'Profile', icon: UserIcon },
 ];
@@ -585,190 +656,224 @@ function DayFlowApp() {
 
         {/* Active Workspace Page */}
         <main className="mx-auto w-full max-w-6xl flex-1 px-6 py-7">
-          {showMemberExperience ? (
-            <>
-              {memberTab === 'my-work' && (
-                <MyWorkScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  selectedDate={selectedWorkDate || bootstrap.todayInTz}
-                  onSelectDate={setSelectedWorkDate}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
-                  quickAddNonce={quickAddNonce}
-                />
-              )}
-              {memberTab === 'my-projects' && (
-                <ProjectsScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
-                />
-              )}
-              {memberTab === 'my-history' && (
-                <MyHistoryScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  selectedDate={selectedWorkDate || bootstrap.todayInTz}
-                  onSelectDate={(d) => {
-                    setSelectedWorkDate(d);
-                    setMemberTab('my-work');
-                  }}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
-                />
-              )}
-              {memberTab === 'team-overview' && (
-                <TeamOverviewScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  selectedDate={selectedWorkDate || bootstrap.todayInTz}
-                  onSelectDate={setSelectedWorkDate}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
-                />
-              )}
-              {memberTab === 'profile' && (
-                <MemberProfileScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  selectedDate={selectedWorkDate || bootstrap.todayInTz}
-                  onSelectDate={setSelectedWorkDate}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
-                />
-              )}
-            </>
-          ) : (
-            <>
-              {effectiveAdminTab === 'overview' && (
-                <AdminOverviewScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                  onNavigate={(tab) => setAdminTab(tab as AdminTab)}
-                />
-              )}
-              {effectiveAdminTab === 'projects' && (
-                <ProjectsScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onOpenProjectConfig={(pid) => {
-                    setConfigProjectScope(pid);
-                    setAdminTab('work-config');
-                  }}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'users' && (
-                <AdminUsersScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'team-work' && (
-                <AdminTeamWorkScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'sprint-overview' && (
-                <AdminSprintOverviewScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'reports' && (
-                <AdminReportsScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'work-config' && (
-                <AdminWorkConfigScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  preselectedConfigProjectId={configProjectScope}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'audit-logs' && isSuperAdmin && (
-                <AdminAuditLogsScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-              {effectiveAdminTab === 'settings' && isSuperAdmin && (
-                <AdminSettingsScreen
-                  data={bootstrap}
-                  activeProjectId={activeProjectId}
-                  onSelectProjectContext={setActiveProjectId}
-                  onRefresh={async () => {
-                    await loadBootstrap(false);
-                  }}
-                  onToast={pushToast}
-                />
-              )}
-            </>
-          )}
+          <Suspense fallback={<ViewSkeleton />}>
+            {showMemberExperience ? (
+              <>
+                {memberTab === 'my-work' && (
+                  <MyWorkScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    selectedDate={selectedWorkDate || bootstrap.todayInTz}
+                    onSelectDate={setSelectedWorkDate}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                    quickAddNonce={quickAddNonce}
+                  />
+                )}
+                {memberTab === 'my-projects' && (
+                  <ProjectsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+                {memberTab === 'my-history' && (
+                  <MyHistoryScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    selectedDate={selectedWorkDate || bootstrap.todayInTz}
+                    onSelectDate={(d) => {
+                      setSelectedWorkDate(d);
+                      setMemberTab('my-work');
+                    }}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+                {memberTab === 'calendar' && (
+                  <CalendarHolidaysLeavesScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+                {memberTab === 'reports' && (
+                  <ProgressReportsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+                {memberTab === 'team-overview' && (
+                  <TeamOverviewScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    selectedDate={selectedWorkDate || bootstrap.todayInTz}
+                    onSelectDate={setSelectedWorkDate}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+                {memberTab === 'profile' && (
+                  <MemberProfileScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    selectedDate={selectedWorkDate || bootstrap.todayInTz}
+                    onSelectDate={setSelectedWorkDate}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    isPreviewMode={isAdminOrSuperAdmin && isPreviewMode}
+                  />
+                )}
+              </>
+            ) : (
+              <>
+                {effectiveAdminTab === 'overview' && (
+                  <AdminOverviewScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                    onNavigate={(tab) => setAdminTab(tab as AdminTab)}
+                  />
+                )}
+                {effectiveAdminTab === 'projects' && (
+                  <ProjectsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onOpenProjectConfig={(pid) => {
+                      setConfigProjectScope(pid);
+                      setAdminTab('work-config');
+                    }}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'users' && (
+                  <AdminUsersScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'team-work' && (
+                  <AdminTeamWorkScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'sprint-overview' && (
+                  <AdminSprintOverviewScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'calendar' && (
+                  <CalendarHolidaysLeavesScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'reports' && (
+                  <AdminReportsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'work-config' && (
+                  <AdminWorkConfigScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    preselectedConfigProjectId={configProjectScope}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'audit-logs' && isSuperAdmin && (
+                  <AdminAuditLogsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+                {effectiveAdminTab === 'settings' && isSuperAdmin && (
+                  <AdminSettingsScreen
+                    data={bootstrap}
+                    activeProjectId={activeProjectId}
+                    onSelectProjectContext={setActiveProjectId}
+                    onRefresh={async () => {
+                      await loadBootstrap(false);
+                    }}
+                    onToast={pushToast}
+                  />
+                )}
+              </>
+            )}
+          </Suspense>
         </main>
       </div>
 

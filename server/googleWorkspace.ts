@@ -9,6 +9,12 @@ export const WORKSHEET_NAMES = [
   'WorkEntries',
   'DailySubmissions',
   'Sprints',
+  'Holidays',
+  'HolidayImports',
+  'Leaves',
+  'ReportPreferences',
+  'SchedulerRuns',
+  'SprintMigrations',
   'WorkFieldDefinitions',
   'WorkFieldOptions',
   'WorkFieldConfigurationVersions',
@@ -16,23 +22,58 @@ export const WORKSHEET_NAMES = [
   'SystemSettings',
 ] as const;
 
+async function fetchSheetsWithRetry(
+  url: string,
+  init: RequestInit,
+  maxRetries = 3
+): Promise<Response> {
+  let attempt = 0;
+  let lastError: unknown;
+  while (attempt <= maxRetries) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status !== 429 && res.status < 500) {
+        return res;
+      }
+      if (attempt === maxRetries) {
+        return res;
+      }
+      const retryAfter = Number.parseInt(res.headers.get('retry-after') || '', 10);
+      const backoffMs = !Number.isNaN(retryAfter)
+        ? Math.min(8000, retryAfter * 1000)
+        : Math.min(8000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 150));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    } catch (err) {
+      lastError = err;
+      if (attempt === maxRetries) throw err;
+      const backoffMs = Math.min(8000, 400 * Math.pow(2, attempt));
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+    attempt += 1;
+  }
+  throw lastError instanceof Error ? lastError : new Error('Google Sheets request failed.');
+}
+
 export async function createDayFlowSpreadsheet(
   accessToken: string,
   title: string
 ): Promise<{ spreadsheetId: string; spreadsheetUrl: string }> {
-  const res = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      properties: { title },
-      sheets: WORKSHEET_NAMES.map((sheetTitle) => ({
-        properties: { title: sheetTitle },
-      })),
-    }),
-  });
+  const res = await fetchSheetsWithRetry(
+    'https://sheets.googleapis.com/v4/spreadsheets',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        properties: { title },
+        sheets: WORKSHEET_NAMES.map((sheetTitle) => ({
+          properties: { title: sheetTitle },
+        })),
+      }),
+    }
+  );
 
   if (!res.ok) {
     const errText = await res.text();
@@ -53,7 +94,7 @@ export async function getSpreadsheetMetadata(
   accessToken: string,
   spreadsheetId: string
 ): Promise<{ title: string; sheetTitles: string[]; spreadsheetUrl: string }> {
-  const res = await fetch(
+  const res = await fetchSheetsWithRetry(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
     )}?fields=properties.title,spreadsheetUrl,sheets.properties.title`,
@@ -96,7 +137,7 @@ async function ensureRequiredTabs(
   );
   if (missing.length === 0) return;
 
-  const res = await fetch(
+  const res = await fetchSheetsWithRetry(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
     )}:batchUpdate`,
@@ -130,7 +171,7 @@ export function sanitizeSheetCell(val: unknown): string | number | boolean {
   return s;
 }
 
-function buildSheetRows(
+export function buildSheetRows(
   store: StoreData
 ): Array<{ range: string; values: unknown[][] }> {
   const rawRows: Array<{ range: string; values: unknown[][] }> = [
@@ -257,7 +298,7 @@ function buildSheetRows(
         [
           'Work ID',
           'Project ID',
-          'User ID',
+          'Work Owner User ID',
           'Work Date',
           'Config Version',
           'Work Summary',
@@ -268,7 +309,11 @@ function buildSheetRows(
           'ADO Reference',
           'Related Work ID',
           'Field Values JSON',
-          'Created By',
+          'Created By Email',
+          'Created By User ID',
+          'Created By Role',
+          'Admin Attributed',
+          'Historical Correction Reason',
           'Created At',
           'Updated At',
         ],
@@ -287,6 +332,10 @@ function buildSheetRows(
           w.relatedWorkId || '',
           JSON.stringify(w.fieldValues),
           w.createdBy,
+          w.createdByUserId || w.userId,
+          w.createdByRole || 'MEMBER',
+          w.isAdminAttributed ? 'Yes' : 'No',
+          w.historicalCorrectionReason || '',
           w.createdAt,
           w.updatedAt,
         ]),
@@ -329,11 +378,17 @@ function buildSheetRows(
         [
           'Sprint ID',
           'Project ID',
+          'Sprint Number',
+          'Financial Year',
           'Name',
           'Objective',
           'Start Date',
           'End Date',
           'Status',
+          'Auto Generated',
+          'Closed At',
+          'Paused At',
+          'Pause Reason',
           'Created By',
           'Created At',
           'Updated At',
@@ -341,14 +396,180 @@ function buildSheetRows(
         ...store.sprints.map((s) => [
           s.sprintId,
           s.projectId,
+          s.sprintNumber ?? '',
+          s.financialYear || '',
           s.name,
           s.objective,
           s.startDate,
           s.endDate,
           s.status,
+          s.isAutoGenerated ? 'Yes' : 'No',
+          s.closedAt || '',
+          s.pausedAt || '',
+          s.pauseReason || '',
           s.createdBy,
           s.createdAt,
           s.updatedAt,
+        ]),
+      ],
+    },
+    {
+      range: 'Holidays!A1',
+      values: [
+        [
+          'Holiday ID',
+          'Name',
+          'Start Date',
+          'End Date',
+          'Holiday Type',
+          'Scope',
+          'Applicable Project IDs',
+          'Description',
+          'Recurring Annually',
+          'Created By',
+          'Created At',
+          'Updated At',
+        ],
+        ...store.holidays.map((h) => [
+          h.holidayId,
+          h.name,
+          h.startDate,
+          h.endDate,
+          h.holidayType,
+          h.scope,
+          (h.projectIds || []).join(','),
+          h.description,
+          h.recurringAnnually ? 'Yes' : 'No',
+          h.createdBy,
+          h.createdAt,
+          h.updatedAt,
+        ]),
+      ],
+    },
+    {
+      range: 'HolidayImports!A1',
+      values: [
+        [
+          'Import ID',
+          'File Name',
+          'File Type',
+          'Total Rows',
+          'Imported Count',
+          'Skipped Count',
+          'Actor Email',
+          'Imported Holiday IDs',
+          'Created At',
+        ],
+        ...store.holidayImports.map((hi) => [
+          hi.importId,
+          hi.fileName,
+          hi.fileType,
+          hi.totalRows,
+          hi.importedCount,
+          hi.skippedCount,
+          hi.actorEmail,
+          hi.importedHolidayIds.join(','),
+          hi.createdAt,
+        ]),
+      ],
+    },
+    {
+      range: 'Leaves!A1',
+      values: [
+        [
+          'Leave ID',
+          'User ID',
+          'Start Date',
+          'End Date',
+          'Leave Type',
+          'Duration Type',
+          'Half-Day Period',
+          'Reason',
+          'Status',
+          'Created By',
+          'Created By Role',
+          'Created At',
+          'Updated At',
+        ],
+        ...store.leaves.map((l) => [
+          l.leaveId,
+          l.userId,
+          l.startDate,
+          l.endDate,
+          l.leaveType,
+          l.durationType,
+          l.halfDayPeriod || '',
+          l.reason || '',
+          l.status,
+          l.createdBy,
+          l.createdByRole,
+          l.createdAt,
+          l.updatedAt,
+        ]),
+      ],
+    },
+    {
+      range: 'ReportPreferences!A1',
+      values: [
+        ['Preference ID', 'User ID', 'Role', 'Columns JSON', 'Updated At'],
+        ...store.reportPreferences.map((rp) => [
+          rp.preferenceId,
+          rp.userId,
+          rp.roleAtSave,
+          JSON.stringify(rp.columns),
+          rp.updatedAt,
+        ]),
+      ],
+    },
+    {
+      range: 'SchedulerRuns!A1',
+      values: [
+        [
+          'Run ID',
+          'Trigger',
+          'Business Date',
+          'Timezone',
+          'Closed Sprints',
+          'Created Sprints',
+          'Activated Sprints',
+          'Recovered Count',
+          'Duration Ms',
+          'Executed At',
+        ],
+        ...store.schedulerRuns.slice(0, 200).map((sr) => [
+          sr.runId,
+          sr.trigger,
+          sr.businessDate,
+          sr.timezone,
+          sr.closedSprintIds.length,
+          sr.createdSprintIds.length,
+          sr.activatedSprintIds.length,
+          sr.recoveredCount,
+          sr.durationMs,
+          sr.executedAt,
+        ]),
+      ],
+    },
+    {
+      range: 'SprintMigrations!A1',
+      values: [
+        [
+          'Migration ID',
+          'Executed At',
+          'Total Inspected',
+          'Preserved Manual Sprints',
+          'Preserved Work Links',
+          'Unambiguous Auto Linked',
+          'Unmapped Notes',
+        ],
+        ...store.sprintMigrations.map((sm) => [
+          sm.migrationId,
+          sm.executedAt,
+          sm.totalInspected,
+          sm.preservedManualSprints,
+          sm.preservedWorkLinks,
+          sm.unambiguousAutoLinkedCount,
+          sm.unmappedNotesCount,
         ]),
       ],
     },
@@ -468,16 +689,33 @@ function buildSheetRows(
         ['timezone', store.systemSettings.timezone],
         ['workingDays', store.systemSettings.workingDays.join(',')],
         ['allowedDomains', store.systemSettings.allowedDomains.join(',')],
-        [
-          'blockPersonalDomains',
-          String(store.systemSettings.blockPersonalDomains),
-        ],
+        ['blockPersonalDomains', String(store.systemSettings.blockPersonalDomains)],
         [
           'allowMemberEntryDeletion',
           String(store.systemSettings.allowMemberEntryDeletion),
         ],
         ['minNoWorkReasonLength', store.systemSettings.minNoWorkReasonLength],
         ['activeConfigVersion', store.systemSettings.activeConfigVersion],
+        [
+          'calendarConfigVersion',
+          store.systemSettings.calendarConfigVersion || 1,
+        ],
+        [
+          'memberMaxBackdateDays',
+          store.systemSettings.memberMaxBackdateDays ?? 14,
+        ],
+        [
+          'allowAdminHistoricalCorrection',
+          String(store.systemSettings.allowAdminHistoricalCorrection ?? true),
+        ],
+        [
+          'allowProjectAdminHolidays',
+          String(store.systemSettings.allowProjectAdminHolidays ?? true),
+        ],
+        [
+          'sprintConfigJson',
+          JSON.stringify(store.systemSettings.sprintConfig || {}),
+        ],
       ],
     },
   ];
@@ -495,7 +733,7 @@ export async function syncStoreToGoogleSheet(
   const meta = await getSpreadsheetMetadata(accessToken, spreadsheetId);
   await ensureRequiredTabs(accessToken, spreadsheetId, meta.sheetTitles);
 
-  const clearRes = await fetch(
+  const clearRes = await fetchSheetsWithRetry(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
     )}/values:batchClear`,
@@ -518,7 +756,7 @@ export async function syncStoreToGoogleSheet(
   }
 
   const data = buildSheetRows(store);
-  const updateRes = await fetch(
+  const updateRes = await fetchSheetsWithRetry(
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
     )}/values:batchUpdate`,

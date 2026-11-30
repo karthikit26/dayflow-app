@@ -1,21 +1,55 @@
+import {
+  getDateRangeList,
+  getDefaultSummarySprints,
+  getNextWorkingWeek,
+  getPreviousWorkingWeek,
+  getWorkingWeekBounds,
+  getWorkingWeekDates,
+  isWeekendDate,
+  shiftIsoDate,
+  type DayClassification,
+  type UserDayAvailability,
+} from '../../shared/workCalendar';
 import type {
   AuditLogEntry,
   AuthMode,
   DailySubmission,
+  HolidayImportRecord,
+  HolidayImportRowPreview,
+  HolidayRecord,
+  LeaveRecord,
   ProjectConfigurationVersion,
   ProjectInvitation,
   ProjectMembership,
   ProjectSummary,
+  ReportColumnPreference,
+  ReportFilterPreferences,
+  SchedulerExecutionLog,
+  SemanticWorkStatus,
+  SprintMigrationReport,
   SprintOverviewSummary,
   SystemSettings,
   TeamDailyOverviewRow,
   UserRecord,
+  UserReportPreference,
   WorkEntry,
   WorkFieldConfigVersion,
   WorkFieldDefinition,
   WorkFieldOption,
 } from '../types';
 import { getFreshIdToken, getInMemoryAccessToken } from './firebase';
+
+export {
+  getDateRangeList,
+  getDefaultSummarySprints,
+  getNextWorkingWeek,
+  getPreviousWorkingWeek,
+  getWorkingWeekBounds,
+  getWorkingWeekDates,
+  isWeekendDate,
+  shiftIsoDate,
+};
+export type { DayClassification, UserDayAvailability };
 
 export interface EffectiveProjectConfig {
   version: number;
@@ -36,6 +70,12 @@ export interface BootstrapPayload {
   projectConfigs: Record<string, EffectiveProjectConfig>;
   projectConfigurationVersions: ProjectConfigurationVersion[];
   sprints: SprintOverviewSummary[];
+  holidays: HolidayRecord[];
+  holidayImports: HolidayImportRecord[];
+  leaves: LeaveRecord[];
+  reportPreference: UserReportPreference;
+  schedulerRuns: SchedulerExecutionLog[];
+  sprintMigrations: SprintMigrationReport[];
   teamDailyOverview: TeamDailyOverviewRow[];
   workEntries: WorkEntry[];
   dailySubmissions: DailySubmission[];
@@ -61,6 +101,85 @@ export type EmailLoginResponse =
       email: string;
       name: string;
     };
+
+export interface TeamCalendarResponse {
+  startDate: string;
+  endDate: string;
+  timezone: string;
+  dates: string[];
+  holidaysInRange: Array<{ date: string; holidays: HolidayRecord[] }>;
+  sprintsInRange: SprintOverviewSummary[];
+  members: Array<{
+    userId: string;
+    name: string;
+    role: string;
+    days: UserDayAvailability[];
+  }>;
+}
+
+export interface WorkReportRow {
+  workId: string;
+  workDate: string;
+  projectId: string;
+  projectName: string;
+  userId: string;
+  memberName: string;
+  summary: string;
+  details: string;
+  category: string;
+  status: string;
+  semanticStatus: SemanticWorkStatus;
+  sprintId: string;
+  sprintName: string;
+  adoReference: string;
+  createdBy: string;
+  createdByUserId: string;
+  createdByRole: string;
+  isAdminAttributed: boolean;
+  historicalCorrectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkReportResponse {
+  rows: WorkReportRow[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summaryCounts: {
+    total: number;
+    completed: number;
+    inProgress: number;
+    blocked: number;
+    adminAttributed: number;
+    categoryBreakdown: Array<{ category: string; count: number }>;
+  };
+}
+
+export interface HolidayImportPreviewResponse {
+  previews: HolidayImportRowPreview[];
+  summary: {
+    totalRows: number;
+    validCount: number;
+    invalidCount: number;
+    duplicateCount: number;
+    overlapCount: number;
+  };
+}
+
+export interface SummaryApiResponse {
+  empty: boolean;
+  completedCount: number;
+  inProgressCount: number;
+  text: string;
+  message?: string;
+  selectionMode: string;
+  selectionLabel: string;
+  usedSprintIds: string[];
+  periodStart?: string;
+  periodEnd?: string;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -175,6 +294,262 @@ export function fetchBootstrap(): Promise<BootstrapPayload> {
   return apiRequest<BootstrapPayload>('/api/bootstrap');
 }
 
+// --- Sprint Actions ---
+export function pauseSprint(
+  sprintId: string,
+  reason: string
+): Promise<SprintOverviewSummary> {
+  return apiRequest<SprintOverviewSummary>(`/api/sprints/${sprintId}/pause`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export function resumeSprint(
+  sprintId: string,
+  reason?: string
+): Promise<SprintOverviewSummary> {
+  return apiRequest<SprintOverviewSummary>(`/api/sprints/${sprintId}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: reason || '' }),
+  });
+}
+
+export function runSprintScheduler(): Promise<SchedulerExecutionLog> {
+  return apiRequest<SchedulerExecutionLog>('/api/sprints/scheduler/run', {
+    method: 'POST',
+  });
+}
+
+export function runSprintMigrationReport(): Promise<SprintMigrationReport> {
+  return apiRequest<SprintMigrationReport>('/api/sprints/migration-report/run', {
+    method: 'POST',
+  });
+}
+
+// --- Holiday Management ---
+export function createHoliday(payload: {
+  name: string;
+  startDate: string;
+  endDate: string;
+  description?: string;
+  holidayType: string;
+  scope: 'Global' | 'Project';
+  projectIds: string[];
+  recurringAnnually?: boolean;
+}): Promise<HolidayRecord> {
+  return apiRequest<HolidayRecord>('/api/holidays', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateHoliday(
+  holidayId: string,
+  payload: Partial<{
+    name: string;
+    startDate: string;
+    endDate: string;
+    description: string;
+    holidayType: string;
+    scope: 'Global' | 'Project';
+    projectIds: string[];
+    recurringAnnually: boolean;
+  }>
+): Promise<HolidayRecord> {
+  return apiRequest<HolidayRecord>(`/api/holidays/${holidayId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteHoliday(holidayId: string): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>(`/api/holidays/${holidayId}`, {
+    method: 'DELETE',
+  });
+}
+
+export function previewHolidayImport(payload: {
+  fileName?: string;
+  fileType: 'csv' | 'xlsx';
+  contentBase64: string;
+}): Promise<HolidayImportPreviewResponse> {
+  return apiRequest<HolidayImportPreviewResponse>('/api/holidays/import/preview', {
+    method: 'POST',
+    body: JSON.stringify({
+      fileName: payload.fileName || `holidays.${payload.fileType}`,
+      fileType: payload.fileType,
+      contentBase64: payload.contentBase64,
+    }),
+  });
+}
+
+export function confirmHolidayImport(payload: {
+  fileName: string;
+  fileType: 'csv' | 'xlsx';
+  rows: Array<{
+    name: string;
+    startDate: string;
+    endDate: string;
+    description?: string;
+    holidayType: string;
+    scope: 'Global' | 'Project';
+    projectIds: string[];
+  }>;
+}): Promise<{
+  importRecord: HolidayImportRecord;
+  importedCount: number;
+  skippedRows: Array<{ name: string; reason: string }>;
+}> {
+  return apiRequest('/api/holidays/import/confirm', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Leave Management ---
+export function createLeave(payload: {
+  userId: string;
+  startDate: string;
+  endDate: string;
+  leaveType: string;
+  durationType: 'Full Day' | 'Half Day';
+  halfDayPeriod?: 'Morning' | 'Afternoon';
+  reason?: string;
+}): Promise<LeaveRecord> {
+  return apiRequest<LeaveRecord>('/api/leaves', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateLeave(
+  leaveId: string,
+  payload: Partial<{
+    startDate: string;
+    endDate: string;
+    leaveType: string;
+    durationType: 'Full Day' | 'Half Day';
+    halfDayPeriod: 'Morning' | 'Afternoon' | null;
+    reason: string;
+    status: 'Recorded' | 'Cancelled';
+  }>
+): Promise<LeaveRecord> {
+  return apiRequest<LeaveRecord>(`/api/leaves/${leaveId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteLeave(leaveId: string): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>(`/api/leaves/${leaveId}`, {
+    method: 'DELETE',
+  });
+}
+
+// --- Calendar ---
+export function fetchTeamCalendar(params: {
+  startDate: string;
+  endDate: string;
+  projectId?: string;
+}): Promise<TeamCalendarResponse> {
+  const qs = new URLSearchParams();
+  qs.set('startDate', params.startDate);
+  qs.set('endDate', params.endDate);
+  if (params.projectId) qs.set('projectId', params.projectId);
+  return apiRequest<TeamCalendarResponse>(`/api/calendar?${qs.toString()}`);
+}
+
+// --- Reports & User Report Preferences ---
+export function fetchWorkReports(params: {
+  projectId?: string;
+  sprintId?: string;
+  userId?: string;
+  semanticStatus?: SemanticWorkStatus;
+  category?: string;
+  startDate?: string;
+  endDate?: string;
+  search?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+}): Promise<WorkReportResponse> {
+  const qs = new URLSearchParams();
+  if (params.projectId) qs.set('projectId', params.projectId);
+  if (params.sprintId) qs.set('sprintId', params.sprintId);
+  if (params.userId) qs.set('userId', params.userId);
+  if (params.semanticStatus) qs.set('semanticStatus', params.semanticStatus);
+  if (params.category) qs.set('category', params.category);
+  if (params.startDate) qs.set('startDate', params.startDate);
+  if (params.endDate) qs.set('endDate', params.endDate);
+  if (params.search) qs.set('search', params.search);
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
+  if (params.sortDir) qs.set('sortDir', params.sortDir);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+  return apiRequest<WorkReportResponse>(`/api/reports/work?${qs.toString()}`);
+}
+
+export function buildReportCsvExportUrl(params: {
+  projectId?: string;
+  sprintId?: string;
+  userId?: string;
+  semanticStatus?: SemanticWorkStatus;
+  category?: string;
+  startDate?: string;
+  endDate?: string;
+  search?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+}): string {
+  const qs = new URLSearchParams();
+  qs.set('format', 'csv');
+  if (params.projectId) qs.set('projectId', params.projectId);
+  if (params.sprintId) qs.set('sprintId', params.sprintId);
+  if (params.userId) qs.set('userId', params.userId);
+  if (params.semanticStatus) qs.set('semanticStatus', params.semanticStatus);
+  if (params.category) qs.set('category', params.category);
+  if (params.startDate) qs.set('startDate', params.startDate);
+  if (params.endDate) qs.set('endDate', params.endDate);
+  if (params.search) qs.set('search', params.search);
+  if (params.sortBy) qs.set('sortBy', params.sortBy);
+  if (params.sortDir) qs.set('sortDir', params.sortDir);
+  return `/api/reports/work?${qs.toString()}`;
+}
+
+export function saveReportPreference(payload: {
+  columns: ReportColumnPreference[];
+  defaultFilters: ReportFilterPreferences;
+  sortBy: string;
+  sortDir: 'asc' | 'desc';
+  pageSize: number;
+}): Promise<UserReportPreference> {
+  return apiRequest<UserReportPreference>('/api/preferences/report', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function resetReportPreference(): Promise<UserReportPreference> {
+  return apiRequest<UserReportPreference>('/api/preferences/report', {
+    method: 'DELETE',
+  });
+}
+
+// --- Weekly Team Update ---
+export function generateWeeklySummary(payload: {
+  sprintIds?: string[];
+  weekStart?: string;
+  weekEnd?: string;
+  projectId?: string;
+}): Promise<SummaryApiResponse> {
+  return apiRequest<SummaryApiResponse>('/api/reports/weekly-summary', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function getEntryFieldsFromBootstrap(
   data: BootstrapPayload,
   entry: WorkEntry
@@ -220,23 +595,15 @@ export function formatUtcInTimezone(utcIso: string, timezone: string): string {
   }
 }
 
+/**
+ * Authoritative Monday–Friday working week bounds (never Mon–Sun).
+ */
 export function getWeekBounds(dateStr: string): { weekStart: string; weekEnd: string } {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  const wd = dt.getUTCDay();
-  const diffToMon = wd === 0 ? -6 : 1 - wd;
-  const mon = new Date(Date.UTC(y, m - 1, d + diffToMon));
-  const sun = new Date(Date.UTC(y, m - 1, d + diffToMon + 6));
+  const bounds = getWorkingWeekBounds(dateStr);
   return {
-    weekStart: mon.toISOString().slice(0, 10),
-    weekEnd: sun.toISOString().slice(0, 10),
+    weekStart: bounds.startDate,
+    weekEnd: bounds.endDate,
   };
-}
-
-export function shiftIsoDate(dateStr: string, deltaDays: number): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
-  return dt.toISOString().slice(0, 10);
 }
 
 export function isHttpUrl(val: string): boolean {

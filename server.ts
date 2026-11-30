@@ -6,6 +6,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
+  getSprintEndBoundaryUtcIso,
+  getWorkingWeekBounds,
+  normalizeSprintStatusValue,
+} from './shared/workCalendar';
+import {
   clearSessionCookie,
   createRequireAuth,
   generateSessionToken,
@@ -25,10 +30,14 @@ import {
   assertNoRoleEscalation,
   canAccessProject,
   canCreateProject,
+  canLogWorkForUser,
+  canManageHoliday,
+  canManageLeaveForUser,
   canManageProject,
   canModifyWorkEntry,
   getAccessibleProjectIds,
   getManageableProjectIds,
+  getUserProjectIds,
 } from './server/authz';
 import {
   createDayFlowSpreadsheet,
@@ -37,21 +46,34 @@ import {
 } from './server/googleWorkspace';
 import {
   appendAudit,
-  assertDayNotLocked,
+  buildHolidayTemplateCsv,
   computeAccessibleProjects,
   computeSprintOverviews,
   computeTeamDailyOverview,
   generateWeeklyTeamUpdate,
+  getDefaultReportColumns,
   getEffectiveProjectConfig,
   getEntryConfigForValidation,
+  getOrBuildUserReportPreference,
+  parseAndValidateHolidayImport,
+  queryWorkReports,
+  sanitizeHolidayListForViewer,
+  sanitizeLeaveListForViewer,
   sanitizeUserForViewer,
+  serializeReportRowsToCsv,
   ServiceError,
   snapshotGlobalConfigVersion,
   snapshotProjectConfigVersion,
+  validateWorkDateAndSprintRules,
 } from './server/services';
+import {
+  computeNextSprintNumberForProject,
+  SprintSchedulerManager,
+} from './server/sprintEngine';
 import {
   createActiveRepository,
   nextEntityId,
+  performHistoricalSprintMigration,
   type IDataRepository,
 } from './server/store';
 import {
@@ -63,15 +85,23 @@ import {
   fieldOptionUpdateSchema,
   fieldUpdateSchema,
   getDateTimePartsInTimezone,
+  holidayCreateSchema,
+  holidayImportConfirmSchema,
+  holidayImportPreviewSchema,
+  holidayUpdateSchema,
   initialWorkspaceSetupSchema,
+  leaveCreateSchema,
+  leaveUpdateSchema,
   profilePasswordSchema,
   projectCreateSchema,
   projectInvitationCreateSchema,
   projectMembershipPatchSchema,
   projectUpdateSchema,
   reopenDaySchema,
+  reportPreferenceSchema,
   settingsUpdateSchema,
   sprintCreateSchema,
+  sprintPauseSchema,
   sprintUpdateSchema,
   userCreateSchema,
   userUpdateSchema,
@@ -79,12 +109,24 @@ import {
   workEntryPatchSchema,
   workEntryPayloadSchema,
 } from './server/validators';
+import {
+  classifyUserDayState,
+  DEFAULT_SPRINT_CONFIG,
+  getAllRelevantHolidaysForDate,
+  getDateRangeList,
+  sanitizeLeaveForViewer,
+} from './shared/workCalendar';
 import type {
+  HolidayImportRecord,
+  HolidayRecord,
+  LeaveRecord,
   Project,
   ProjectConfigurationVersion,
   ProjectInvitation,
   ProjectMembership,
+  SemanticWorkStatus,
   SprintStatus,
+  UserReportPreference,
   WorkFieldDefinition,
   WorkFieldOption,
 } from './src/types';
@@ -164,8 +206,10 @@ function sameOriginAndCsrfGuard(req: Request, res: Response, next: NextFunction)
 
 export function createApiApp(repository: IDataRepository) {
   const app = express();
+  const sprintScheduler = new SprintSchedulerManager(repository);
+  app.locals.sprintScheduler = sprintScheduler;
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -621,6 +665,15 @@ export function createApiApp(repository: IDataRepository) {
           linkedSpreadsheetUrl: undefined,
         };
 
+    const visibleHolidays = sanitizeHolidayListForViewer(store, user);
+    const visibleLeaves = sanitizeLeaveListForViewer(store, user);
+    const reportPreference = getOrBuildUserReportPreference(store, user);
+    const visibleHolidayImports = isSuperAdmin
+      ? store.holidayImports.slice(0, 50)
+      : isAdmin
+      ? store.holidayImports.filter((hi) => hi.actorId === user.userId).slice(0, 20)
+      : [];
+
     res.json({
       currentUser: user,
       todayInTz,
@@ -633,6 +686,14 @@ export function createApiApp(repository: IDataRepository) {
       projectConfigs,
       projectConfigurationVersions: visibleProjectConfigVersions,
       sprints,
+      holidays: visibleHolidays,
+      holidayImports: visibleHolidayImports,
+      leaves: visibleLeaves,
+      reportPreference,
+      schedulerRuns: isSuperAdmin
+        ? store.schedulerRuns.slice(0, 25)
+        : store.schedulerRuns.slice(0, 5),
+      sprintMigrations: isSuperAdmin ? store.sprintMigrations.slice(0, 10) : [],
       teamDailyOverview,
       workEntries: visibleWorkEntries,
       dailySubmissions: visibleSubmissions,
@@ -798,6 +859,56 @@ export function createApiApp(repository: IDataRepository) {
           createdAt: nowIso,
         };
         draft.projectConfigurationVersions.push(cfg);
+
+        // Auto-generate initial current Mon-Fri & next Mon-Fri sprints when enabled
+        const sConfig = {
+          ...DEFAULT_SPRINT_CONFIG,
+          ...(draft.systemSettings.sprintConfig || {}),
+        };
+        if (project.status === 'Active' && sConfig.autoGenerateEnabled) {
+          // Ensure no duplicate and respect weekend rules on startup/reconcile
+          const { dateStr: todayInTz } = getDateTimePartsInTimezone(
+            new Date(),
+            draft.systemSettings.timezone || 'Asia/Kolkata'
+          );
+          const curWeek = getWorkingWeekBounds(todayInTz);
+          const wd = new Date(Date.UTC(
+            Number(todayInTz.slice(0, 4)),
+            Number(todayInTz.slice(5, 7)) - 1,
+            Number(todayInTz.slice(8, 10))
+          )).getUTCDay();
+          if (wd >= 1 && wd <= 5) {
+            const { sprintNumber, financialYear } = computeNextSprintNumberForProject(
+              [],
+              curWeek.startDate,
+              sConfig
+            );
+            const sprId = nextEntityId(
+              draft,
+              'sprint',
+              'SPR',
+              draft.sprints.map((s) => s.sprintId)
+            );
+            draft.sprints.unshift({
+              sprintId: sprId,
+              projectId,
+              name: `${sConfig.prefix} ${sprintNumber} (FY ${financialYear})`,
+              objective: `Automated Monday–Friday working sprint (${curWeek.startDate} to ${curWeek.endDate}) for ${project.name}.`,
+              startDate: curWeek.startDate,
+              endDate: curWeek.endDate,
+              status: 'Active',
+              sprintNumber,
+              financialYear,
+              isAutoGenerated: true,
+              configVersion: draft.systemSettings.calendarConfigVersion || 1,
+              pauseHistory: [],
+              modificationHistory: [],
+              createdBy: 'SYSTEM',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
 
         appendAudit(draft, {
           actorId: actor.userId,
@@ -1319,7 +1430,7 @@ export function createApiApp(repository: IDataRepository) {
   });
 
   // =========================================================================
-  // PROJECT-AWARE WORK ENTRIES
+  // PROJECT-AWARE FLEXIBLE WORK ENTRIES (With Admin Attribution & Backdate Rules)
   // =========================================================================
   app.post('/api/work-entries', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -1328,7 +1439,14 @@ export function createApiApp(repository: IDataRepository) {
       if (!parsed.success) {
         throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid work entry payload');
       }
-      const { projectId, workDate, fieldValues, relatedWorkId } = parsed.data;
+      const {
+        projectId,
+        workDate,
+        fieldValues,
+        relatedWorkId,
+        targetUserId,
+        historicalCorrectionReason,
+      } = parsed.data;
 
       const created = await repository.mutate((draft) => {
         const project = draft.projects.find((p) => p.projectId === projectId);
@@ -1339,10 +1457,14 @@ export function createApiApp(repository: IDataRepository) {
             `Project "${project.name}" is ${project.status} and cannot accept new work entries.`
           );
         }
-        if (!canAccessProject(draft, actor, projectId)) {
+
+        const workOwnerId = targetUserId ? targetUserId.trim() : actor.userId;
+        if (!canLogWorkForUser(draft, actor, workOwnerId, projectId)) {
           throw new ServiceError(
             403,
-            'You do not have membership access to log work for this project.'
+            workOwnerId !== actor.userId
+              ? 'You are not authorized to attribute work entries to that team member.'
+              : 'You do not have membership access to log work for this project.'
           );
         }
 
@@ -1353,8 +1475,6 @@ export function createApiApp(repository: IDataRepository) {
         if (workDate > todayInTz) {
           throw new ServiceError(400, `Cannot log work for a future date (${workDate}).`);
         }
-
-        assertDayNotLocked(draft, actor.userId, workDate);
 
         const activeConfig = getEffectiveProjectConfig(draft, projectId);
         let validated;
@@ -1370,6 +1490,16 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(400, err instanceof Error ? err.message : 'Validation failed');
         }
 
+        const { resolvedSprintId, requiresHistoricalAudit } =
+          validateWorkDateAndSprintRules({
+            draft,
+            actor,
+            projectId,
+            workDate,
+            sprintId: validated.sprintId,
+            historicalCorrectionReason,
+          });
+
         const nowIso = new Date().toISOString();
         const workId = nextEntityId(
           draft,
@@ -1377,10 +1507,11 @@ export function createApiApp(repository: IDataRepository) {
           'WRK',
           draft.workEntries.map((w) => w.workId)
         );
+        const isAdminAttributed = workOwnerId !== actor.userId;
         const entry = {
           workId,
           projectId,
-          userId: actor.userId,
+          userId: workOwnerId,
           workDate,
           configVersion: activeConfig.version,
           configScope: activeConfig.isProjectOverride
@@ -1391,10 +1522,14 @@ export function createApiApp(repository: IDataRepository) {
           category: validated.category,
           status: validated.status,
           semanticStatus: validated.semanticStatus,
-          sprintId: validated.sprintId,
+          sprintId: resolvedSprintId,
           adoReference: validated.adoReference,
           relatedWorkId: relatedWorkId || undefined,
           createdBy: actor.email,
+          createdByUserId: actor.userId,
+          createdByRole: actor.role,
+          isAdminAttributed,
+          historicalCorrectionReason: historicalCorrectionReason || undefined,
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -1404,7 +1539,11 @@ export function createApiApp(repository: IDataRepository) {
           actorId: actor.userId,
           actorEmail: actor.email,
           actorRole: actor.role,
-          action: 'WORK_ENTRY_CREATED',
+          action: isAdminAttributed
+            ? 'ADMIN_WORK_ENTRY_CREATED'
+            : requiresHistoricalAudit
+            ? 'HISTORICAL_WORK_ENTRY_CREATED'
+            : 'WORK_ENTRY_CREATED',
           entityType: 'WorkEntry',
           entityId: entry.workId,
           projectId,
@@ -1437,7 +1576,14 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(403, 'You are not authorized to edit this work entry.');
         }
 
-        assertDayNotLocked(draft, entry.userId, entry.workDate);
+        const nextWorkDate = parsed.data.workDate ?? entry.workDate;
+        const { dateStr: todayInTz } = getDateTimePartsInTimezone(
+          new Date(),
+          draft.systemSettings.timezone
+        );
+        if (nextWorkDate > todayInTz) {
+          throw new ServiceError(400, `Cannot log work for a future date (${nextWorkDate}).`);
+        }
 
         const cfg = getEntryConfigForValidation(
           draft,
@@ -1460,16 +1606,30 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(400, err instanceof Error ? err.message : 'Validation failed');
         }
 
+        const { resolvedSprintId, requiresHistoricalAudit } =
+          validateWorkDateAndSprintRules({
+            draft,
+            actor,
+            projectId: entry.projectId,
+            workDate: nextWorkDate,
+            sprintId: validated.sprintId ?? entry.sprintId,
+            historicalCorrectionReason: parsed.data.historicalCorrectionReason,
+          });
+
         const previous = structuredClone(entry);
+        entry.workDate = nextWorkDate;
         entry.fieldValues = validated.cleaned;
         entry.summary = validated.summary;
         entry.category = validated.category;
         entry.status = validated.status;
         entry.semanticStatus = validated.semanticStatus;
-        entry.sprintId = validated.sprintId;
+        entry.sprintId = resolvedSprintId;
         entry.adoReference = validated.adoReference;
         if (parsed.data.relatedWorkId !== undefined) {
           entry.relatedWorkId = parsed.data.relatedWorkId || undefined;
+        }
+        if (parsed.data.historicalCorrectionReason) {
+          entry.historicalCorrectionReason = parsed.data.historicalCorrectionReason;
         }
         entry.updatedAt = new Date().toISOString();
 
@@ -1478,7 +1638,7 @@ export function createApiApp(repository: IDataRepository) {
           actorEmail: actor.email,
           actorRole: actor.role,
           action:
-            entry.userId !== actor.userId
+            entry.userId !== actor.userId || requiresHistoricalAudit
               ? 'ADMIN_WORK_ENTRY_CORRECTED'
               : 'WORK_ENTRY_UPDATED',
           entityType: 'WorkEntry',
@@ -1516,7 +1676,16 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(403, 'Entry deletion is disabled by system policy.');
         }
 
-        assertDayNotLocked(draft, entry.userId, entry.workDate);
+        // Prevent non-Admin from deleting closed-sprint entries
+        if (entry.sprintId && actor.role === 'MEMBER') {
+          const sprint = draft.sprints.find((s) => s.sprintId === entry.sprintId);
+          if (sprint && sprint.status === 'Closed') {
+            throw new ServiceError(
+              403,
+              'Cannot delete work entries associated with a Closed sprint.'
+            );
+          }
+        }
 
         const removed = draft.workEntries.splice(idx, 1)[0];
         appendAudit(draft, {
@@ -1735,7 +1904,7 @@ export function createApiApp(repository: IDataRepository) {
   });
 
   // =========================================================================
-  // PROJECT-SCOPED SPRINTS
+  // PROJECT-SCOPED SPRINTS, PAUSE/RESUME, SCHEDULER & MIGRATION
   // =========================================================================
   app.post('/api/sprints', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -1756,6 +1925,20 @@ export function createApiApp(repository: IDataRepository) {
             'You do not have Project Admin permission to create sprints for this project.'
           );
         }
+        const duplicateBoundary = draft.sprints.some(
+          (s) =>
+            s.projectId === input.projectId &&
+            s.startDate === input.startDate &&
+            s.endDate === input.endDate &&
+            s.status !== 'Archived'
+        );
+        if (duplicateBoundary) {
+          throw new ServiceError(
+            409,
+            `A sprint for ${input.startDate} to ${input.endDate} already exists in this project.`
+          );
+        }
+
         const nowIso = new Date().toISOString();
         const sprintId = nextEntityId(
           draft,
@@ -1764,6 +1947,19 @@ export function createApiApp(repository: IDataRepository) {
           draft.sprints.map((s) => s.sprintId),
           3
         );
+        const sConfig = {
+          ...DEFAULT_SPRINT_CONFIG,
+          ...(draft.systemSettings.sprintConfig || {}),
+        };
+        const projectSprints = draft.sprints.filter(
+          (s) => s.projectId === input.projectId
+        );
+        const nextNumInfo = computeNextSprintNumberForProject(
+          projectSprints,
+          input.startDate,
+          sConfig
+        );
+
         const sprint = {
           sprintId,
           projectId: input.projectId,
@@ -1771,7 +1967,13 @@ export function createApiApp(repository: IDataRepository) {
           objective: input.objective,
           startDate: input.startDate,
           endDate: input.endDate,
-          status: input.status as SprintStatus,
+          status: normalizeSprintStatusValue(input.status) as SprintStatus,
+          sprintNumber: input.sprintNumber ?? nextNumInfo.sprintNumber,
+          financialYear: input.financialYear ?? nextNumInfo.financialYear,
+          isAutoGenerated: false,
+          configVersion: draft.systemSettings.calendarConfigVersion || 1,
+          pauseHistory: [],
+          modificationHistory: [],
           createdBy: admin.email,
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1822,18 +2024,65 @@ export function createApiApp(repository: IDataRepository) {
         }
 
         const prev = structuredClone(sprint);
-        sprint.name = patch.name ?? sprint.name;
-        sprint.objective = patch.objective ?? sprint.objective;
-        sprint.startDate = nextStart;
-        sprint.endDate = nextEnd;
-        if (patch.status) sprint.status = patch.status as SprintStatus;
-        sprint.updatedAt = new Date().toISOString();
+        const changes: Record<string, { from: unknown; to: unknown }> = {};
+        if (patch.name !== undefined && patch.name !== sprint.name) {
+          changes.name = { from: sprint.name, to: patch.name };
+          sprint.name = patch.name;
+        }
+        if (patch.objective !== undefined && patch.objective !== sprint.objective) {
+          changes.objective = { from: sprint.objective, to: patch.objective };
+          sprint.objective = patch.objective;
+        }
+        if (patch.startDate !== undefined && patch.startDate !== sprint.startDate) {
+          changes.startDate = { from: sprint.startDate, to: patch.startDate };
+          sprint.startDate = patch.startDate;
+        }
+        if (patch.endDate !== undefined && patch.endDate !== sprint.endDate) {
+          changes.endDate = { from: sprint.endDate, to: patch.endDate };
+          sprint.endDate = patch.endDate;
+        }
+        if (patch.sprintNumber !== undefined && patch.sprintNumber !== sprint.sprintNumber) {
+          changes.sprintNumber = { from: sprint.sprintNumber, to: patch.sprintNumber };
+          sprint.sprintNumber = patch.sprintNumber;
+        }
+        if (patch.financialYear !== undefined && patch.financialYear !== sprint.financialYear) {
+          changes.financialYear = { from: sprint.financialYear, to: patch.financialYear };
+          sprint.financialYear = patch.financialYear;
+        }
+        if (patch.status) {
+          const normStatus = normalizeSprintStatusValue(patch.status);
+          if (normStatus !== sprint.status) {
+            changes.status = { from: sprint.status, to: normStatus };
+            sprint.status = normStatus;
+            if (normStatus === 'Closed' && !sprint.closedAt) {
+              sprint.closedAt = getSprintEndBoundaryUtcIso(
+                sprint.endDate,
+                draft.systemSettings.timezone || 'Asia/Kolkata'
+              );
+            }
+          }
+        }
+        const nowIso = new Date().toISOString();
+        sprint.updatedAt = nowIso;
+        if (!sprint.modificationHistory) sprint.modificationHistory = [];
+        if (Object.keys(changes).length > 0) {
+          sprint.modificationHistory.push({
+            modifiedAt: nowIso,
+            actorId: admin.userId,
+            actorEmail: admin.email,
+            changes,
+            reason: patch.reason,
+          });
+        }
 
         appendAudit(draft, {
           actorId: admin.userId,
           actorEmail: admin.email,
           actorRole: admin.role,
-          action: 'SPRINT_UPDATED',
+          action:
+            changes.name && Object.keys(changes).length === 1
+              ? 'SPRINT_RENAMED'
+              : 'SPRINT_UPDATED',
           entityType: 'Sprint',
           entityId: sprintId,
           projectId: sprint.projectId,
@@ -1843,6 +2092,1113 @@ export function createApiApp(repository: IDataRepository) {
         return sprint;
       });
       res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sprints/:sprintId/pause', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const admin = req.authMember!;
+      const sprintId = String(req.params.sprintId);
+      const parsed = sprintPauseSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid pause request');
+      }
+
+      const updated = await repository.mutate((draft) => {
+        const sprint = draft.sprints.find((s) => s.sprintId === sprintId);
+        if (!sprint) throw new ServiceError(404, 'Sprint not found.');
+        if (!canManageProject(draft, admin, sprint.projectId)) {
+          throw new ServiceError(403, 'Not authorized to pause sprints in this project.');
+        }
+        if (sprint.status === 'Closed' || sprint.status === 'Archived') {
+          throw new ServiceError(
+            400,
+            `Cannot pause a sprint that is already ${sprint.status}.`
+          );
+        }
+        if (sprint.status === 'Paused') {
+          throw new ServiceError(409, 'Sprint is already Paused.');
+        }
+
+        const prevStatus = sprint.status;
+        const nowIso = new Date().toISOString();
+        sprint.status = 'Paused';
+        sprint.pausedAt = nowIso;
+        sprint.pausedBy = admin.email;
+        sprint.pauseReason = parsed.data.reason || 'Paused by Project Admin';
+        sprint.updatedAt = nowIso;
+        if (!sprint.pauseHistory) sprint.pauseHistory = [];
+        sprint.pauseHistory.push({
+          action: 'Paused',
+          actorId: admin.userId,
+          actorEmail: admin.email,
+          reason: sprint.pauseReason,
+          timestamp: nowIso,
+        });
+
+        appendAudit(draft, {
+          actorId: admin.userId,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'SPRINT_PAUSED',
+          entityType: 'Sprint',
+          entityId: sprintId,
+          projectId: sprint.projectId,
+          previousValue: { status: prevStatus },
+          newValue: {
+            status: 'Paused',
+            pausedAt: nowIso,
+            reason: sprint.pauseReason,
+            endDate: sprint.endDate,
+          },
+        });
+        return sprint;
+      });
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sprints/:sprintId/resume', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const admin = req.authMember!;
+      const sprintId = String(req.params.sprintId);
+      const parsed = sprintPauseSchema.safeParse(req.body || {});
+      const note = parsed.success ? parsed.data.reason : '';
+
+      const updated = await repository.mutate((draft) => {
+        const sprint = draft.sprints.find((s) => s.sprintId === sprintId);
+        if (!sprint) throw new ServiceError(404, 'Sprint not found.');
+        if (!canManageProject(draft, admin, sprint.projectId)) {
+          throw new ServiceError(403, 'Not authorized to resume sprints in this project.');
+        }
+        if (sprint.status !== 'Paused') {
+          throw new ServiceError(400, 'Only Paused sprints can be resumed.');
+        }
+
+        const timezone = draft.systemSettings.timezone || 'Asia/Kolkata';
+        const todayInTz = getDateTimePartsInTimezone(new Date(), timezone).dateStr;
+        const nowIso = new Date().toISOString();
+
+        // Preserve authoritative Friday closing boundary: never extend a past-due Friday sprint!
+        let nextStatus: SprintStatus;
+        if (todayInTz > sprint.endDate) {
+          nextStatus = 'Closed';
+          sprint.closedAt =
+            sprint.closedAt || getSprintEndBoundaryUtcIso(sprint.endDate, timezone);
+        } else if (todayInTz < sprint.startDate) {
+          nextStatus = 'Scheduled';
+        } else {
+          nextStatus = 'Active';
+        }
+
+        sprint.status = nextStatus;
+        sprint.updatedAt = nowIso;
+        if (!sprint.pauseHistory) sprint.pauseHistory = [];
+        sprint.pauseHistory.push({
+          action: 'Resumed',
+          actorId: admin.userId,
+          actorEmail: admin.email,
+          reason: note || `Resumed as ${nextStatus}`,
+          timestamp: nowIso,
+        });
+        sprint.pausedAt = undefined;
+        sprint.pausedBy = undefined;
+        sprint.pauseReason = undefined;
+
+        appendAudit(draft, {
+          actorId: admin.userId,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'SPRINT_RESUMED',
+          entityType: 'Sprint',
+          entityId: sprintId,
+          projectId: sprint.projectId,
+          previousValue: { status: 'Paused' },
+          newValue: { status: nextStatus, reason: note || undefined },
+        });
+        return sprint;
+      });
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sprints/scheduler/run', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const admin = req.authMember!;
+      const mgr = req.app.locals.sprintScheduler as SprintSchedulerManager;
+      const runLog = await mgr.runOnce({
+        trigger: 'manual',
+        actorId: admin.userId,
+        actorEmail: admin.email,
+      });
+      res.json(runLog);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/sprints/migration-report', requireAuth, requireSuperAdmin, async (_req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const store = await repository.read();
+      res.json({ reports: store.sprintMigrations });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sprints/migration-report/run', requireAuth, requireSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const admin = req.authMember!;
+      const report = await repository.mutate((draft) =>
+        performHistoricalSprintMigration(draft, admin.email)
+      );
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // HOLIDAY MANAGEMENT & BULK CSV / XLSX IMPORT
+  // =========================================================================
+  app.get('/api/holidays/template', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const csv = buildHolidayTemplateCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="dayflow-holiday-template.csv"'
+    );
+    res.send(csv);
+  });
+
+  app.get('/api/holidays', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const store = await repository.read();
+      let items = sanitizeHolidayListForViewer(store, viewer);
+
+      const year = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+      const month = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+      const projectId =
+        typeof req.query.projectId === 'string' ? req.query.projectId.trim() : '';
+      const holidayType =
+        typeof req.query.holidayType === 'string' ? req.query.holidayType.trim() : '';
+      const scope = typeof req.query.scope === 'string' ? req.query.scope.trim() : '';
+
+      if (year) {
+        items = items.filter(
+          (h) => h.startDate.startsWith(year) || h.endDate.startsWith(year)
+        );
+      }
+      if (month && year) {
+        const prefix = `${year}-${month.padStart(2, '0')}`;
+        items = items.filter(
+          (h) =>
+            (h.startDate <= `${prefix}-31` && h.endDate >= `${prefix}-01`)
+        );
+      }
+      if (projectId) {
+        items = items.filter(
+          (h) => h.scope === 'Global' || h.projectIds.includes(projectId)
+        );
+      }
+      if (holidayType) {
+        items = items.filter((h) => h.holidayType === holidayType);
+      }
+      if (scope) {
+        items = items.filter((h) => h.scope === scope);
+      }
+      res.json({ holidays: items });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/holidays', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const parsed = holidayCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid holiday payload');
+      }
+      const input = parsed.data;
+      if (input.endDate < input.startDate) {
+        throw new ServiceError(400, 'Holiday end date cannot precede start date.');
+      }
+      if (input.scope === 'Project' && input.projectIds.length === 0) {
+        throw new ServiceError(
+          400,
+          'At least one applicable project is required for project-scoped holidays.'
+        );
+      }
+
+      const created = await repository.mutate((draft) => {
+        const effectiveProjectIds =
+          input.scope === 'Global' ? [] : Array.from(new Set(input.projectIds));
+        if (
+          !canManageHoliday(draft, actor, input.scope, effectiveProjectIds)
+        ) {
+          throw new ServiceError(
+            403,
+            input.scope === 'Global'
+              ? 'Only Super Admin can create Global holidays.'
+              : 'You are not authorized to manage holidays for one or more selected projects.'
+          );
+        }
+
+        // Duplicate / overlap validation
+        const conflict = draft.holidays.find((h) => {
+          if (!(input.startDate <= h.endDate && input.endDate >= h.startDate)) {
+            return false;
+          }
+          if (input.scope === 'Global' && h.scope === 'Global') return true;
+          if (input.scope === 'Project' && h.scope === 'Project') {
+            return h.projectIds.some((pid) => effectiveProjectIds.includes(pid));
+          }
+          return false;
+        });
+        if (conflict) {
+          throw new ServiceError(
+            409,
+            `Date range overlaps existing holiday "${conflict.name}" (${conflict.startDate} to ${conflict.endDate}).`
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        const holidayId = nextEntityId(
+          draft,
+          'holiday',
+          'HOL',
+          draft.holidays.map((h) => h.holidayId)
+        );
+        const record: HolidayRecord = {
+          holidayId,
+          name: input.name,
+          startDate: input.startDate,
+          endDate: input.endDate,
+          description: input.description,
+          holidayType: input.holidayType as HolidayRecord['holidayType'],
+          scope: input.scope,
+          projectIds: effectiveProjectIds,
+          recurringAnnually: input.recurringAnnually,
+          createdBy: actor.email,
+          createdByUserId: actor.userId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        draft.holidays.push(record);
+        draft.holidays.sort((a, b) => a.startDate.localeCompare(b.startDate));
+
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'HOLIDAY_CREATED',
+          entityType: 'Holiday',
+          entityId: holidayId,
+          projectId: effectiveProjectIds[0],
+          newValue: record,
+        });
+        return record;
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/holidays/:holidayId', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const holidayId = String(req.params.holidayId);
+      const parsed = holidayUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid holiday update');
+      }
+      const patch = parsed.data;
+
+      const updated = await repository.mutate((draft) => {
+        const hol = draft.holidays.find((h) => h.holidayId === holidayId);
+        if (!hol) throw new ServiceError(404, 'Holiday not found.');
+
+        const nextScope = patch.scope ?? hol.scope;
+        const nextProjectIds =
+          nextScope === 'Global'
+            ? []
+            : Array.from(new Set(patch.projectIds ?? hol.projectIds));
+        if (!canManageHoliday(draft, actor, hol.scope, hol.projectIds)) {
+          throw new ServiceError(403, 'Not authorized to modify this holiday.');
+        }
+        if (!canManageHoliday(draft, actor, nextScope, nextProjectIds)) {
+          throw new ServiceError(403, 'Not authorized for target holiday scope or projects.');
+        }
+
+        const nextStart = patch.startDate ?? hol.startDate;
+        const nextEnd = patch.endDate ?? hol.endDate;
+        if (nextEnd < nextStart) {
+          throw new ServiceError(400, 'Holiday end date cannot precede start date.');
+        }
+
+        const conflict = draft.holidays.find((h) => {
+          if (h.holidayId === holidayId) return false;
+          if (!(nextStart <= h.endDate && nextEnd >= h.startDate)) return false;
+          if (nextScope === 'Global' && h.scope === 'Global') return true;
+          if (nextScope === 'Project' && h.scope === 'Project') {
+            return h.projectIds.some((pid) => nextProjectIds.includes(pid));
+          }
+          return false;
+        });
+        if (conflict) {
+          throw new ServiceError(
+            409,
+            `Overlaps existing holiday "${conflict.name}" (${conflict.startDate} to ${conflict.endDate}).`
+          );
+        }
+
+        const prev = structuredClone(hol);
+        if (patch.name !== undefined) hol.name = patch.name;
+        hol.startDate = nextStart;
+        hol.endDate = nextEnd;
+        if (patch.description !== undefined) hol.description = patch.description;
+        if (patch.holidayType !== undefined) {
+          hol.holidayType = patch.holidayType as HolidayRecord['holidayType'];
+        }
+        hol.scope = nextScope;
+        hol.projectIds = nextProjectIds;
+        if (patch.recurringAnnually !== undefined) {
+          hol.recurringAnnually = patch.recurringAnnually;
+        }
+        hol.updatedAt = new Date().toISOString();
+
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'HOLIDAY_UPDATED',
+          entityType: 'Holiday',
+          entityId: holidayId,
+          projectId: nextProjectIds[0],
+          previousValue: prev,
+          newValue: structuredClone(hol),
+        });
+        return hol;
+      });
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/holidays/:holidayId', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const holidayId = String(req.params.holidayId);
+      await repository.mutate((draft) => {
+        const idx = draft.holidays.findIndex((h) => h.holidayId === holidayId);
+        if (idx === -1) throw new ServiceError(404, 'Holiday not found.');
+        const hol = draft.holidays[idx];
+        if (!canManageHoliday(draft, actor, hol.scope, hol.projectIds)) {
+          throw new ServiceError(403, 'Not authorized to delete this holiday.');
+        }
+        const removed = draft.holidays.splice(idx, 1)[0];
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'HOLIDAY_DELETED',
+          entityType: 'Holiday',
+          entityId: holidayId,
+          projectId: hol.projectIds[0],
+          previousValue: removed,
+        });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/holidays/import/preview', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const parsed = holidayImportPreviewSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid upload payload');
+      }
+      const store = await repository.read();
+      const result = await parseAndValidateHolidayImport({
+        store,
+        actor,
+        fileType: parsed.data.fileType,
+        contentBase64: parsed.data.contentBase64,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/holidays/import/confirm', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const parsed = holidayImportConfirmSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid import confirmation payload');
+      }
+      const { fileName, fileType, rows } = parsed.data;
+
+      const result = await repository.mutate((draft) => {
+        const nowIso = new Date().toISOString();
+        const createdIds: string[] = [];
+        const skippedRows: Array<{ name: string; reason: string }> = [];
+
+        for (const r of rows) {
+          if (r.endDate < r.startDate) {
+            skippedRows.push({ name: r.name, reason: 'End date precedes start date' });
+            continue;
+          }
+          const projectIds = r.scope === 'Global' ? [] : Array.from(new Set(r.projectIds));
+          if (r.scope === 'Project' && projectIds.length === 0) {
+            skippedRows.push({ name: r.name, reason: 'Missing applicable project' });
+            continue;
+          }
+          if (!canManageHoliday(draft, actor, r.scope, projectIds)) {
+            skippedRows.push({ name: r.name, reason: 'Unauthorized scope or project' });
+            continue;
+          }
+
+          const conflict = draft.holidays.find((h) => {
+            if (!(r.startDate <= h.endDate && r.endDate >= h.startDate)) return false;
+            if (r.scope === 'Global' && h.scope === 'Global') return true;
+            if (r.scope === 'Project' && h.scope === 'Project') {
+              return h.projectIds.some((pid) => projectIds.includes(pid));
+            }
+            return false;
+          });
+          if (conflict) {
+            skippedRows.push({
+              name: r.name,
+              reason: `Overlaps/duplicates ${conflict.name} (${conflict.startDate})`,
+            });
+            continue;
+          }
+
+          const holidayId = nextEntityId(
+            draft,
+            'holiday',
+            'HOL',
+            draft.holidays.map((h) => h.holidayId)
+          );
+          draft.holidays.push({
+            holidayId,
+            name: r.name,
+            startDate: r.startDate,
+            endDate: r.endDate,
+            description: r.description,
+            holidayType: r.holidayType as HolidayRecord['holidayType'],
+            scope: r.scope,
+            projectIds,
+            createdBy: actor.email,
+            createdByUserId: actor.userId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          createdIds.push(holidayId);
+        }
+
+        if (createdIds.length === 0) {
+          throw new ServiceError(
+            400,
+            skippedRows[0]?.reason || 'No valid non-overlapping holiday rows could be imported.'
+          );
+        }
+
+        draft.holidays.sort((a, b) => a.startDate.localeCompare(b.startDate));
+        const importRecord: HolidayImportRecord = {
+          importId: nextEntityId(
+            draft,
+            'holiday_import',
+            'HIMP',
+            draft.holidayImports.map((hi) => hi.importId)
+          ),
+          fileName,
+          fileType,
+          totalRows: rows.length,
+          importedCount: createdIds.length,
+          skippedCount: skippedRows.length,
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          importedHolidayIds: createdIds,
+          createdAt: nowIso,
+        };
+        draft.holidayImports.unshift(importRecord);
+
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'HOLIDAY_BULK_IMPORTED',
+          entityType: 'HolidayImport',
+          entityId: importRecord.importId,
+          newValue: {
+            fileName,
+            fileType,
+            importedCount: createdIds.length,
+            skippedCount: skippedRows.length,
+          },
+        });
+
+        return { importRecord, importedCount: createdIds.length, skippedRows };
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // INDIVIDUAL TEAM MEMBER LEAVE MANAGEMENT (Role-Scoped Privacy)
+  // =========================================================================
+  app.get('/api/leaves', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const store = await repository.read();
+      const leaves = sanitizeLeaveListForViewer(store, viewer);
+      res.json({ leaves });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/leaves', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const parsed = leaveCreateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid leave payload');
+      }
+      const input = parsed.data;
+      if (input.endDate < input.startDate) {
+        throw new ServiceError(400, 'Leave end date cannot precede start date.');
+      }
+      if (input.durationType === 'Half Day' && input.startDate !== input.endDate) {
+        throw new ServiceError(
+          400,
+          'Half-day leave must start and end on the same date.'
+        );
+      }
+      if (input.durationType === 'Half Day' && !input.halfDayPeriod) {
+        throw new ServiceError(
+          400,
+          'Select Morning or Afternoon for a half-day leave.'
+        );
+      }
+
+      const created = await repository.mutate((draft) => {
+        const target = draft.users.find((u) => u.userId === input.userId);
+        if (!target) throw new ServiceError(404, 'Selected user not found.');
+        if (!canManageLeaveForUser(draft, actor, input.userId)) {
+          throw new ServiceError(
+            403,
+            'You are not authorized to record leave for this user.'
+          );
+        }
+
+        // Overlap & duplicate check
+        const overlap = draft.leaves.find((l) => {
+          if (l.status === 'Cancelled' || l.userId !== input.userId) return false;
+          if (!(input.startDate <= l.endDate && input.endDate >= l.startDate)) {
+            return false;
+          }
+          if (
+            input.durationType === 'Half Day' &&
+            l.durationType === 'Half Day' &&
+            l.halfDayPeriod &&
+            input.halfDayPeriod &&
+            l.halfDayPeriod !== input.halfDayPeriod
+          ) {
+            return false;
+          }
+          return true;
+        });
+        if (overlap) {
+          throw new ServiceError(
+            409,
+            `Overlaps existing leave record (${overlap.startDate} to ${overlap.endDate}, ${overlap.leaveType}).`
+          );
+        }
+
+        const nowIso = new Date().toISOString();
+        const leaveId = nextEntityId(
+          draft,
+          'leave',
+          'LVE',
+          draft.leaves.map((l) => l.leaveId)
+        );
+        const memberProjectIds = getUserProjectIds(draft, input.userId);
+
+        const record: LeaveRecord = {
+          leaveId,
+          userId: input.userId,
+          startDate: input.startDate,
+          endDate: input.endDate,
+          leaveType: input.leaveType as LeaveRecord['leaveType'],
+          durationType: input.durationType,
+          halfDayPeriod:
+            input.durationType === 'Half Day' ? input.halfDayPeriod : undefined,
+          reason: input.reason || undefined,
+          status: 'Recorded',
+          projectIds: memberProjectIds,
+          createdBy: actor.email,
+          createdByUserId: actor.userId,
+          createdByRole: actor.role,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        draft.leaves.push(record);
+        draft.leaves.sort((a, b) => b.startDate.localeCompare(a.startDate));
+
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'LEAVE_CREATED',
+          entityType: 'Leave',
+          entityId: leaveId,
+          projectId: memberProjectIds[0],
+          newValue: {
+            leaveId,
+            userId: input.userId,
+            startDate: input.startDate,
+            endDate: input.endDate,
+            leaveType: input.leaveType,
+            durationType: input.durationType,
+          },
+        });
+        return record;
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/leaves/:leaveId', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const leaveId = String(req.params.leaveId);
+      const parsed = leaveUpdateSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid leave update');
+      }
+      const patch = parsed.data;
+
+      const updated = await repository.mutate((draft) => {
+        const leave = draft.leaves.find((l) => l.leaveId === leaveId);
+        if (!leave) throw new ServiceError(404, 'Leave record not found.');
+        if (!canManageLeaveForUser(draft, actor, leave.userId)) {
+          throw new ServiceError(403, 'Not authorized to update this leave record.');
+        }
+
+        const nextStart = patch.startDate ?? leave.startDate;
+        const nextEnd = patch.endDate ?? leave.endDate;
+        const nextDur = patch.durationType ?? leave.durationType;
+        const nextPeriod =
+          nextDur === 'Half Day'
+            ? patch.halfDayPeriod === null
+              ? undefined
+              : patch.halfDayPeriod ?? leave.halfDayPeriod ?? 'Morning'
+            : undefined;
+
+        if (nextEnd < nextStart) {
+          throw new ServiceError(400, 'Leave end date cannot precede start date.');
+        }
+        if (nextDur === 'Half Day' && nextStart !== nextEnd) {
+          throw new ServiceError(400, 'Half-day leave must be a single date.');
+        }
+
+        const nextStatus = patch.status ?? leave.status;
+        if (nextStatus !== 'Cancelled') {
+          const overlap = draft.leaves.find((l) => {
+            if (l.leaveId === leaveId || l.status === 'Cancelled' || l.userId !== leave.userId) {
+              return false;
+            }
+            if (!(nextStart <= l.endDate && nextEnd >= l.startDate)) return false;
+            if (
+              nextDur === 'Half Day' &&
+              l.durationType === 'Half Day' &&
+              l.halfDayPeriod &&
+              nextPeriod &&
+              l.halfDayPeriod !== nextPeriod
+            ) {
+              return false;
+            }
+            return true;
+          });
+          if (overlap) {
+            throw new ServiceError(
+              409,
+              `Overlaps existing leave record (${overlap.startDate} to ${overlap.endDate}).`
+            );
+          }
+        }
+
+        const prev = structuredClone(leave);
+        leave.startDate = nextStart;
+        leave.endDate = nextEnd;
+        leave.durationType = nextDur;
+        leave.halfDayPeriod = nextPeriod;
+        if (patch.leaveType !== undefined) {
+          leave.leaveType = patch.leaveType as LeaveRecord['leaveType'];
+        }
+        if (patch.reason !== undefined) {
+          leave.reason = patch.reason || undefined;
+        }
+        leave.status = nextStatus;
+        leave.updatedAt = new Date().toISOString();
+
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'LEAVE_UPDATED',
+          entityType: 'Leave',
+          entityId: leaveId,
+          previousValue: prev,
+          newValue: structuredClone(leave),
+        });
+        return leave;
+      });
+      res.json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/leaves/:leaveId', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const actor = req.authMember!;
+      const leaveId = String(req.params.leaveId);
+      await repository.mutate((draft) => {
+        const idx = draft.leaves.findIndex((l) => l.leaveId === leaveId);
+        if (idx === -1) throw new ServiceError(404, 'Leave record not found.');
+        const leave = draft.leaves[idx];
+        if (!canManageLeaveForUser(draft, actor, leave.userId)) {
+          throw new ServiceError(403, 'Not authorized to delete this leave record.');
+        }
+        const removed = draft.leaves.splice(idx, 1)[0];
+        appendAudit(draft, {
+          actorId: actor.userId,
+          actorEmail: actor.email,
+          actorRole: actor.role,
+          action: 'LEAVE_DELETED',
+          entityType: 'Leave',
+          entityId: leaveId,
+          previousValue: removed,
+        });
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // SHARED WORK CALENDAR & TEAM AVAILABILITY MATRIX
+  // =========================================================================
+  app.get('/api/calendar', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const store = await repository.read();
+      const timezone = store.systemSettings.timezone || 'Asia/Kolkata';
+      const todayInTz = getDateTimePartsInTimezone(new Date(), timezone).dateStr;
+      const defaultWeek = getWorkingWeekBounds(todayInTz);
+
+      const startDate =
+        typeof req.query.startDate === 'string' && dateRegex.test(req.query.startDate)
+          ? req.query.startDate
+          : defaultWeek.startDate;
+      const endDate =
+        typeof req.query.endDate === 'string' && dateRegex.test(req.query.endDate)
+          ? req.query.endDate
+          : defaultWeek.endDate;
+      const projectId =
+        typeof req.query.projectId === 'string' && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : undefined;
+
+      const accessibleProjects = getAccessibleProjectIds(store, viewer);
+      if (projectId && !accessibleProjects.has(projectId)) {
+        throw new ServiceError(403, 'Access denied for requested project.');
+      }
+
+      const manageableProjects = getManageableProjectIds(store, viewer);
+      const dates = getDateRangeList(startDate, endDate);
+      const workingDays = store.systemSettings.workingDays || [1, 2, 3, 4, 5];
+
+      const memberIdsInScope = new Set<string>();
+      if (viewer.role === 'SUPER_ADMIN' && !projectId) {
+        for (const u of store.users) {
+          if (u.status === 'Active') memberIdsInScope.add(u.userId);
+        }
+      } else {
+        for (const m of store.projectMemberships) {
+          if (
+            m.membershipStatus === 'Active' &&
+            (projectId ? m.projectId === projectId : accessibleProjects.has(m.projectId))
+          ) {
+            memberIdsInScope.add(m.userId);
+          }
+        }
+        if (!projectId) memberIdsInScope.add(viewer.userId);
+      }
+
+      const holidaysInRange = dates.map((d) => ({
+        date: d,
+        holidays: projectId
+          ? sanitizeHolidayListForViewer(store, viewer).filter(
+              (h) =>
+                (h.scope === 'Global' || h.projectIds.includes(projectId)) &&
+                d >= h.startDate &&
+                d <= h.endDate
+            )
+          : getAllRelevantHolidaysForDate(
+              sanitizeHolidayListForViewer(store, viewer),
+              d,
+              accessibleProjects
+            ),
+      }));
+
+      const members = store.users
+        .filter((u) => u.status === 'Active' && memberIdsInScope.has(u.userId))
+        .map((u) => {
+          const memberPids = getUserProjectIds(store, u.userId);
+          const sanitizedLeaves = store.leaves
+            .filter((l) => l.userId === u.userId)
+            .map((l) =>
+              sanitizeLeaveForViewer(l, viewer, manageableProjects, memberPids)
+            );
+          const allRelHols = sanitizeHolidayListForViewer(store, viewer);
+
+          const days = dates.map((d) => {
+            const canSeeEntries =
+              viewer.role === 'SUPER_ADMIN' ||
+              u.userId === viewer.userId ||
+              (viewer.role === 'ADMIN' &&
+                (projectId
+                  ? manageableProjects.has(projectId)
+                  : memberPids.some((pid) => manageableProjects.has(pid))));
+
+            const count = canSeeEntries
+              ? store.workEntries.filter(
+                  (w) =>
+                    w.userId === u.userId &&
+                    w.workDate === d &&
+                    (projectId
+                      ? w.projectId === projectId
+                      : accessibleProjects.has(w.projectId))
+                ).length
+              : 0;
+
+            return classifyUserDayState({
+              userId: u.userId,
+              date: d,
+              workEntryCount: count,
+              holidays: allRelHols,
+              leaves: sanitizedLeaves,
+              projectId,
+              workingDays,
+            });
+          });
+
+          return {
+            userId: u.userId,
+            name: u.name,
+            role: u.role,
+            days,
+          };
+        });
+
+      const sprintsInRange = store.sprints.filter(
+        (s) =>
+          (projectId ? s.projectId === projectId : accessibleProjects.has(s.projectId)) &&
+          s.status !== 'Archived' &&
+          s.startDate <= endDate &&
+          s.endDate >= startDate
+      );
+
+      res.json({
+        startDate,
+        endDate,
+        timezone,
+        dates,
+        holidaysInRange,
+        sprintsInRange,
+        members,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================================
+  // ROLE-SCOPED PROGRESS & WORK REPORTS + PERSONAL REPORT PREFERENCES
+  // =========================================================================
+  app.get('/api/reports/work', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const store = await repository.read();
+      const format = typeof req.query.format === 'string' ? req.query.format.trim() : 'json';
+
+      const semanticRaw =
+        typeof req.query.semanticStatus === 'string' ? req.query.semanticStatus.trim() : '';
+      const semanticStatus =
+        semanticRaw === 'completed' ||
+        semanticRaw === 'in_progress' ||
+        semanticRaw === 'blocked'
+          ? (semanticRaw as SemanticWorkStatus)
+          : undefined;
+
+      const report = queryWorkReports(store, viewer, {
+        projectId:
+          typeof req.query.projectId === 'string' ? req.query.projectId.trim() || undefined : undefined,
+        sprintId:
+          typeof req.query.sprintId === 'string' ? req.query.sprintId.trim() || undefined : undefined,
+        userId:
+          typeof req.query.userId === 'string' ? req.query.userId.trim() || undefined : undefined,
+        semanticStatus,
+        category:
+          typeof req.query.category === 'string' ? req.query.category.trim() || undefined : undefined,
+        startDate:
+          typeof req.query.startDate === 'string' && dateRegex.test(req.query.startDate)
+            ? req.query.startDate
+            : undefined,
+        endDate:
+          typeof req.query.endDate === 'string' && dateRegex.test(req.query.endDate)
+            ? req.query.endDate
+            : undefined,
+        search:
+          typeof req.query.search === 'string' ? req.query.search : undefined,
+        sortBy:
+          typeof req.query.sortBy === 'string' ? req.query.sortBy : 'workDate',
+        sortDir: req.query.sortDir === 'asc' ? 'asc' : 'desc',
+        page: format === 'csv' ? 1 : Number(req.query.page) || 1,
+        pageSize: format === 'csv' ? 10000 : Number(req.query.pageSize) || 25,
+        unbounded: format === 'csv',
+      });
+
+      if (format === 'csv') {
+        const pref = getOrBuildUserReportPreference(store, viewer);
+        const csv = serializeReportRowsToCsv(report.rows, pref.columns);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          'attachment; filename="dayflow-work-report.csv"'
+        );
+        res.send(csv);
+        return;
+      }
+
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/preferences/report', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const store = await repository.read();
+      res.json(getOrBuildUserReportPreference(store, viewer));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.put('/api/preferences/report', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const parsed = reportPreferenceSchema.safeParse(req.body);
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid report preference');
+      }
+
+      const saved = await repository.mutate((draft) => {
+        const nowIso = new Date().toISOString();
+        const cleanedColumns = parsed.data.columns.map((c) =>
+          viewer.role === 'MEMBER' && c.columnId === 'member'
+            ? { ...c, visible: false }
+            : c
+        );
+        const pref: UserReportPreference = {
+          preferenceId: viewer.userId,
+          userId: viewer.userId,
+          roleAtSave: viewer.role,
+          columns: cleanedColumns,
+          defaultFilters: parsed.data.defaultFilters,
+          sortBy: parsed.data.sortBy,
+          sortDir: parsed.data.sortDir,
+          pageSize: parsed.data.pageSize,
+          updatedAt: nowIso,
+        };
+        const idx = draft.reportPreferences.findIndex(
+          (p) => p.userId === viewer.userId
+        );
+        if (idx >= 0) {
+          draft.reportPreferences[idx] = pref;
+        } else {
+          draft.reportPreferences.push(pref);
+        }
+        appendAudit(draft, {
+          actorId: viewer.userId,
+          actorEmail: viewer.email,
+          actorRole: viewer.role,
+          action: 'REPORT_PREFERENCE_SAVED',
+          entityType: 'ReportPreference',
+          entityId: viewer.userId,
+        });
+        return pref;
+      });
+      res.json(saved);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/preferences/report', requireAuth, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const viewer = req.authMember!;
+      const resetPref = await repository.mutate((draft) => {
+        draft.reportPreferences = draft.reportPreferences.filter(
+          (p) => p.userId !== viewer.userId
+        );
+        appendAudit(draft, {
+          actorId: viewer.userId,
+          actorEmail: viewer.email,
+          actorRole: viewer.role,
+          action: 'REPORT_PREFERENCE_RESET',
+          entityType: 'ReportPreference',
+          entityId: viewer.userId,
+        });
+        return {
+          preferenceId: viewer.userId,
+          userId: viewer.userId,
+          roleAtSave: viewer.role,
+          columns: getDefaultReportColumns(viewer.role),
+          defaultFilters: {},
+          sortBy: 'workDate',
+          sortDir: 'desc',
+          pageSize: 25,
+          updatedAt: new Date().toISOString(),
+        } as UserReportPreference;
+      });
+      res.json(resetPref);
     } catch (err) {
       next(err);
     }
@@ -2670,30 +4026,40 @@ export function createApiApp(repository: IDataRepository) {
   });
 
   // =========================================================================
-  // WEEKLY SUMMARY GENERATOR (Project & Role Scoped)
+  // SPRINT-BASED WEEKLY SUMMARY GENERATOR (Project & Role Scoped)
   // =========================================================================
   app.post('/api/reports/weekly-summary', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const actor = req.authMember!;
-      const weekStart = String(req.body?.weekStart || '');
-      const weekEnd = String(req.body?.weekEnd || '');
+      const sprintIds = Array.isArray(req.body?.sprintIds)
+        ? (req.body.sprintIds as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        : undefined;
+      const weekStart =
+        typeof req.body?.weekStart === 'string' && dateRegex.test(req.body.weekStart)
+          ? req.body.weekStart
+          : undefined;
+      const weekEnd =
+        typeof req.body?.weekEnd === 'string' && dateRegex.test(req.body.weekEnd)
+          ? req.body.weekEnd
+          : undefined;
       const projectId =
         typeof req.body?.projectId === 'string' && req.body.projectId.trim()
           ? req.body.projectId.trim()
           : undefined;
 
-      if (!dateRegex.test(weekStart) || !dateRegex.test(weekEnd) || weekEnd < weekStart) {
-        throw new ServiceError(400, 'Valid reporting week start and end dates are required.');
+      if (weekStart && weekEnd && weekEnd < weekStart) {
+        throw new ServiceError(400, 'Reporting week end date cannot precede start date.');
       }
 
       const store = await repository.read();
-      const summary = generateWeeklyTeamUpdate(
-        store,
-        actor,
+      const summary = generateWeeklyTeamUpdate(store, actor, {
+        sprintIds,
         weekStart,
         weekEnd,
-        projectId
-      );
+        projectId,
+      });
 
       await repository.mutate((draft) => {
         appendAudit(draft, {
@@ -2702,9 +4068,14 @@ export function createApiApp(repository: IDataRepository) {
           actorRole: actor.role,
           action: 'WEEKLY_SUMMARY_GENERATED',
           entityType: 'WeeklySummary',
-          entityId: `${weekStart}_to_${weekEnd}`,
+          entityId:
+            summary.usedSprintIds.length > 0
+              ? summary.usedSprintIds.join(',')
+              : `${summary.periodStart}_to_${summary.periodEnd}`,
           projectId,
           newValue: {
+            selectionMode: summary.selectionMode,
+            usedSprintIds: summary.usedSprintIds,
             completedCount: summary.completedCount,
             inProgressCount: summary.inProgressCount,
           },
@@ -2731,13 +4102,27 @@ export function createApiApp(repository: IDataRepository) {
 
       const updated = await repository.mutate((draft) => {
         const prev = structuredClone(draft.systemSettings);
+        const nextSprintConfig = patch.sprintConfig
+          ? {
+              ...DEFAULT_SPRINT_CONFIG,
+              ...(draft.systemSettings.sprintConfig || {}),
+              ...patch.sprintConfig,
+            }
+          : draft.systemSettings.sprintConfig;
+
         draft.systemSettings = {
           ...draft.systemSettings,
           ...patch,
+          sprintConfig: nextSprintConfig,
+          workingDays: [1, 2, 3, 4, 5],
+          calendarConfigVersion:
+            (draft.systemSettings.calendarConfigVersion || 1) + 1,
         };
         const action =
           prev.timezone !== draft.systemSettings.timezone
             ? 'TIMEZONE_UPDATED'
+            : patch.sprintConfig
+            ? 'SPRINT_CONFIG_UPDATED'
             : 'SYSTEM_SETTINGS_UPDATED';
 
         appendAudit(draft, {
@@ -2915,17 +4300,29 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`DayFlow server listening on http://0.0.0.0:${PORT}`);
+    const scheduler = app.locals.sprintScheduler as SprintSchedulerManager | undefined;
+    if (scheduler) {
+      void scheduler.start();
+    }
   });
 
-  const shutdown = (signal: string) => {
+  const shutdown = async (signal: string) => {
     console.log(`Received ${signal}, shutting down DayFlow server...`);
+    const scheduler = app.locals.sprintScheduler as SprintSchedulerManager | undefined;
+    if (scheduler) {
+      await scheduler.stop().catch(() => undefined);
+    }
     httpServer.close(() => {
       process.exit(0);
     });
     setTimeout(() => process.exit(0), 5000).unref();
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
 }
 
 const isMainEntry =
