@@ -11,7 +11,6 @@ import {
   Briefcase,
   CalendarDays,
   ClipboardList,
-  Command,
   Eye,
   FolderKanban,
   History,
@@ -20,6 +19,7 @@ import {
   MailPlus,
   Menu,
   RefreshCw,
+  Search,
   Settings,
   ShieldCheck,
   Sliders,
@@ -580,11 +580,10 @@ function DayFlowApp() {
               type="button"
               onClick={() => setCommandOpen(true)}
               className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600 hover:border-slate-300 hover:bg-white whitespace-nowrap shrink-0"
-              title="Open Quick Switcher (Ctrl+K / ⌘K)"
+              title="Open Quick Jump"
             >
-              <Command className="h-3.5 w-3.5 text-slate-400" />
+              <Search className="h-3.5 w-3.5 text-slate-400" />
               <span>Quick Jump</span>
-              <kbd className="ml-1 font-mono text-[10px] text-slate-400">⌘K</kbd>
             </button>
 
             {/* Interactive Project Switcher */}

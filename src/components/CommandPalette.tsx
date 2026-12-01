@@ -247,11 +247,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             })
           )}
         </div>
-
-        <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50 px-4 py-2 text-[11px] text-slate-500">
-          <span>Use ↑↓ to move · Enter to select</span>
-          <span className="font-mono">Esc to close</span>
-        </div>
       </div>
     </div>
   );

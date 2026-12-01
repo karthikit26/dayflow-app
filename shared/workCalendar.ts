@@ -469,6 +469,152 @@ export function getSprintForDate(
   return matches[0];
 }
 
+export function normalizeSprintName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function getSprintWorkingWeekKey(
+  projectId: string,
+  startDate: string
+): string {
+  return `${projectId}::${getWorkingWeekBounds(startDate).startDate}`;
+}
+
+function extractNumericSprintToken(s: Pick<Sprint, 'sprintNumber' | 'name'>): number | null {
+  if (typeof s.sprintNumber === 'number' && Number.isFinite(s.sprintNumber)) {
+    return s.sprintNumber;
+  }
+  const m = /\b(\d+)\b/.exec(s.name || '');
+  if (!m) return null;
+  const parsed = Number.parseInt(m[1], 10);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function computeNextSprintNumber(
+  projectSprints: Sprint[],
+  targetStartDate: string,
+  config?: Partial<SprintConfig>
+): { sprintNumber: number; financialYear: string } {
+  const merged = { ...DEFAULT_SPRINT_CONFIG, ...(config || {}) };
+  const fy = getFinancialYearInfo(
+    targetStartDate,
+    merged.fyStartMonth,
+    merged.fyStartDay
+  );
+  const financialYear = fy.financialYearShort;
+
+  const relevant = merged.resetNumberingOnFyChange
+    ? projectSprints.filter((s) => {
+        if (s.financialYear) {
+          return s.financialYear === financialYear;
+        }
+        return s.startDate >= fy.startDate && s.startDate <= fy.endDate;
+      })
+    : projectSprints;
+
+  let maxNum = 0;
+  for (const s of relevant) {
+    const n = extractNumericSprintToken(s);
+    if (n !== null && n > maxNum) {
+      maxNum = n;
+    }
+  }
+
+  const sprintNumber =
+    maxNum === 0 ? Math.max(1, merged.startingNumber || 1) : maxNum + 1;
+
+  return { sprintNumber, financialYear };
+}
+
+export function suggestSprintSchedule(params: {
+  sprints: Sprint[];
+  projectId: string;
+  todayStr: string;
+  config?: Partial<SprintConfig>;
+  sourceSprint?: Sprint;
+}): {
+  startDate: string;
+  endDate: string;
+  sprintNumber: number;
+  financialYear: string;
+  name: string;
+  objective: string;
+  status: 'Scheduled' | 'Active';
+} {
+  const { sprints, projectId, todayStr, config, sourceSprint } = params;
+  const merged = { ...DEFAULT_SPRINT_CONFIG, ...(config || {}) };
+  const projectSprints = sprints.filter(
+    (s) => s.projectId === projectId && s.status !== 'Archived'
+  );
+
+  let candidate = sourceSprint
+    ? getNextWorkingWeek(sourceSprint.endDate)
+    : isWeekendDate(todayStr)
+    ? getNextWorkingWeek(todayStr)
+    : getWorkingWeekBounds(todayStr);
+
+  for (let i = 0; i < 104; i += 1) {
+    const hasConflict = projectSprints.some((s) => {
+      const sWeek = getWorkingWeekBounds(s.startDate).startDate;
+      if (sWeek === candidate.startDate) return true;
+      return s.startDate <= candidate.endDate && s.endDate >= candidate.startDate;
+    });
+    if (!hasConflict) break;
+    candidate = getNextWorkingWeek(candidate.endDate);
+  }
+
+  const { sprintNumber, financialYear } = computeNextSprintNumber(
+    sprints.filter((s) => s.projectId === projectId),
+    candidate.startDate,
+    merged
+  );
+
+  let suggestedName = formatSprintName(merged.namingTemplate, {
+    prefix: merged.prefix,
+    number: sprintNumber,
+    financialYear,
+  });
+
+  if (sourceSprint?.name) {
+    const suffixMatch = /\s([—–:-]\s+.+)$/.exec(sourceSprint.name.trim());
+    if (suffixMatch?.[1]) {
+      const candidateWithTopic = `${suggestedName} ${suffixMatch[1].trim()}`;
+      if (
+        !projectSprints.some(
+          (s) => normalizeSprintName(s.name) === normalizeSprintName(candidateWithTopic)
+        )
+      ) {
+        suggestedName = candidateWithTopic;
+      }
+    }
+  }
+
+  // Ensure suggested name does not collide with any existing sprint name in this project
+  if (
+    projectSprints.some(
+      (s) => normalizeSprintName(s.name) === normalizeSprintName(suggestedName)
+    )
+  ) {
+    suggestedName = `${suggestedName} (${candidate.startDate})`;
+  }
+
+  const isCurrentWorkingWeek =
+    !isWeekendDate(todayStr) &&
+    todayStr >= candidate.startDate &&
+    todayStr <= candidate.endDate;
+
+  return {
+    startDate: candidate.startDate,
+    endDate: candidate.endDate,
+    sprintNumber,
+    financialYear,
+    name: suggestedName,
+    objective: sourceSprint?.objective || '',
+    status: isCurrentWorkingWeek ? 'Active' : 'Scheduled',
+  };
+}
+
+
 export interface DefaultSummarySprintsSelection {
   isWeekend: boolean;
   mode: 'weekday_current' | 'weekend_most_recent_closed' | 'fallback_latest';

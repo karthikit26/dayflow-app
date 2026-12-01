@@ -138,6 +138,8 @@
         "createdByRole": { "type": "string", "maxLength": 32 },
         "isAdminAttributed": { "type": "boolean" },
         "historicalCorrectionReason": { "type": "string", "maxLength": 500 },
+        "isHolidayException": { "type": "boolean" },
+        "holidayExceptionReason": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

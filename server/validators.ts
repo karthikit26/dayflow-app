@@ -273,6 +273,8 @@ export const workEntryPayloadSchema = z.object({
   relatedWorkId: z.string().trim().optional(),
   targetUserId: z.string().trim().optional(),
   historicalCorrectionReason: z.string().trim().max(500).optional(),
+  holidayExceptionReason: z.string().trim().max(500).optional(),
+  idempotencyKey: z.string().trim().min(4).max(120).optional(),
 });
 
 export const workEntryPatchSchema = z.object({
@@ -280,6 +282,7 @@ export const workEntryPatchSchema = z.object({
   fieldValues: z.record(z.string(), z.unknown()),
   relatedWorkId: z.string().trim().optional().nullable(),
   historicalCorrectionReason: z.string().trim().max(500).optional(),
+  holidayExceptionReason: z.string().trim().max(500).optional(),
 });
 
 export const completeDaySchema = z.object({
@@ -303,17 +306,29 @@ const sprintStatusInputSchema = z
 export const sprintCreateSchema = z.object({
   projectId: z.string().trim().min(1, 'Project selection is required'),
   name: z.string().trim().min(2).max(120),
-  objective: z.string().trim().min(2).max(1000),
+  objective: z.string().trim().max(1000).optional().default(''),
   startDate: z.string().regex(dateRegex),
   endDate: z.string().regex(dateRegex),
   status: sprintStatusInputSchema.default('Scheduled'),
   sprintNumber: z.number().int().min(1).max(9999).optional(),
   financialYear: z.string().trim().max(16).optional(),
+  idempotencyKey: z.string().trim().min(4).max(120).optional(),
+});
+
+export const sprintCloneSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  objective: z.string().trim().max(1000).optional(),
+  startDate: z.string().regex(dateRegex).optional(),
+  endDate: z.string().regex(dateRegex).optional(),
+  status: z.enum(['Scheduled', 'Active']).optional(),
+  sprintNumber: z.number().int().min(1).max(9999).optional(),
+  financialYear: z.string().trim().max(16).optional(),
+  idempotencyKey: z.string().trim().min(4).max(120).optional(),
 });
 
 export const sprintUpdateSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
-  objective: z.string().trim().min(2).max(1000).optional(),
+  objective: z.string().trim().max(1000).optional(),
   startDate: z.string().regex(dateRegex).optional(),
   endDate: z.string().regex(dateRegex).optional(),
   status: sprintStatusInputSchema.optional(),

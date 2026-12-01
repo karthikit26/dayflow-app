@@ -18,6 +18,7 @@ import {
   getSprintEndBoundaryUtcIso,
   getWorkingWeekBounds,
   localDateTimeToUtcIso,
+  shiftIsoDate,
 } from '../shared/workCalendar';
 import type { Sprint, StoreData, UserRecord, WorkEntry } from '../src/types';
 
@@ -1439,5 +1440,324 @@ describe('Holidays (CSV/XLSX), Leaves, Flexible Logging, Attribution, Reports & 
     for (const tabName of WORKSHEET_NAMES) {
       assert.ok(sheets.some((s) => s.range === `${tabName}!A1`));
     }
+  });
+
+  it('clones sprints cleanly without copying work entries or history, and prevents duplicate sprints & double submits', async () => {
+    // 1. Clone closedSprintAlphaId -> creates brand-new sprint with future Mon-Fri week, never Closed, 0 entries
+    const nextWeek1 = getNextWorkingWeek(todayStr);
+    const nextWeek2 = getNextWorkingWeek(nextWeek1.startDate);
+    const cloneRes = await apiCall(
+      baseUrl,
+      `/api/sprints/${closedSprintAlphaId}/clone`,
+      {
+        method: 'POST',
+        cookie: adminCookie,
+        body: {
+          startDate: nextWeek2.startDate,
+          endDate: nextWeek2.endDate,
+          name: 'Sprint 90 (FY 27) — Cloned Release',
+          status: 'Scheduled',
+          idempotencyKey: 'clone-key-alpha-1',
+        },
+      }
+    );
+    assert.equal(cloneRes.status, 201);
+    const clonedId = cloneRes.json.sprintId;
+    assert.notEqual(clonedId, closedSprintAlphaId);
+    assert.equal(cloneRes.json.projectId, prjAlphaId);
+    assert.equal(cloneRes.json.status, 'Scheduled');
+    assert.deepEqual(cloneRes.json.pauseHistory || [], []);
+
+    const bootstrapAfterClone = await apiCall(baseUrl, '/api/bootstrap', {
+      cookie: adminCookie,
+    });
+    assert.equal(bootstrapAfterClone.status, 200);
+    const clonedSummary = bootstrapAfterClone.json.sprints.find(
+      (s: any) => s.sprintId === clonedId
+    );
+    assert.ok(clonedSummary);
+    assert.equal(clonedSummary.totalEntries, 0);
+    assert.equal(clonedSummary.completedCount, 0);
+
+    // Retrying with same idempotencyKey returns existing cloned sprint cleanly without duplicate
+    const cloneRetry = await apiCall(
+      baseUrl,
+      `/api/sprints/${closedSprintAlphaId}/clone`,
+      {
+        method: 'POST',
+        cookie: adminCookie,
+        body: {
+          startDate: nextWeek2.startDate,
+          endDate: nextWeek2.endDate,
+          name: 'Sprint 90 (FY 27) — Cloned Release',
+          status: 'Scheduled',
+          idempotencyKey: 'clone-key-alpha-1',
+        },
+      }
+    );
+    assert.equal(cloneRetry.status, 201);
+    assert.equal(cloneRetry.json.sprintId, clonedId);
+
+    // 2. Duplicate sprint prevention: duplicate working week -> 409 DUPLICATE_SPRINT with existingSprint
+    const dupWeek = await apiCall(baseUrl, '/api/sprints', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        projectId: prjAlphaId,
+        name: 'Sprint 91 (FY 27) — Duplicate Week',
+        startDate: nextWeek2.startDate,
+        endDate: nextWeek2.endDate,
+        status: 'Scheduled',
+      },
+    });
+    assert.equal(dupWeek.status, 409);
+    assert.equal(dupWeek.json.code, 'DUPLICATE_SPRINT');
+    assert.equal(dupWeek.json.existingSprint?.sprintId, clonedId);
+
+    // Duplicate normalized sprint name in non-overlapping week -> 409 DUPLICATE_SPRINT
+    const nextWeek3 = getNextWorkingWeek(nextWeek2.startDate);
+    const dupName = await apiCall(baseUrl, '/api/sprints', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        projectId: prjAlphaId,
+        name: '  sprint 90 (fy 27) — cloned release  ',
+        startDate: nextWeek3.startDate,
+        endDate: nextWeek3.endDate,
+        status: 'Scheduled',
+      },
+    });
+    assert.equal(dupName.status, 409);
+    assert.equal(dupName.json.code, 'DUPLICATE_SPRINT');
+    assert.equal(dupName.json.existingSprint?.sprintId, clonedId);
+
+    // 3. Parallel race condition on identical create request (without shared idempotencyKey)
+    const [raceA, raceB] = await Promise.all([
+      apiCall(baseUrl, '/api/sprints', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: {
+          projectId: prjAlphaId,
+          name: 'Sprint 92 (FY 27) — Race Safe',
+          startDate: nextWeek3.startDate,
+          endDate: nextWeek3.endDate,
+          status: 'Scheduled',
+          idempotencyKey: 'race-key-a',
+        },
+      }),
+      apiCall(baseUrl, '/api/sprints', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: {
+          projectId: prjAlphaId,
+          name: 'Sprint 92 (FY 27) — Race Safe',
+          startDate: nextWeek3.startDate,
+          endDate: nextWeek3.endDate,
+          status: 'Scheduled',
+          idempotencyKey: 'race-key-b',
+        },
+      }),
+    ]);
+    const raceStatuses = [raceA.status, raceB.status].sort();
+    assert.deepEqual(raceStatuses, [201, 409]);
+
+    // Verify SPRINT_CLONED audit event recorded
+    const logsBoot = await apiCall(baseUrl, '/api/bootstrap', {
+      cookie: superCookie,
+    });
+    assert.equal(logsBoot.status, 200);
+    assert.ok(
+      logsBoot.json.auditLogs.some(
+        (l: any) => l.action === 'SPRINT_CLONED' && l.entityId === clonedId
+      )
+    );
+  });
+
+  it('blocks Members from logging/moving work onto Holidays, supports Admin Holiday Exceptions, and preserves prior work', async () => {
+    const prevWeek = getPreviousWorkingWeek(todayStr);
+    const holidayDate = shiftIsoDate(prevWeek.startDate, 2); // Wednesday of previous week
+
+    // Create holiday on Wednesday of previous week
+    const holCreate = await apiCall(baseUrl, '/api/holidays', {
+      method: 'POST',
+      cookie: superCookie,
+      body: {
+        name: 'Midweek Maintenance Holiday',
+        startDate: holidayDate,
+        endDate: holidayDate,
+        holidayType: 'Company Holiday',
+        scope: 'Global',
+        projectIds: [],
+      },
+    });
+    assert.equal(holCreate.status, 201);
+
+    // Also add holiday on prevWeek.startDate (where Priya already has historical work) and confirm prior entry remains intact
+    const priorHol = await apiCall(baseUrl, '/api/holidays', {
+      method: 'POST',
+      cookie: superCookie,
+      body: {
+        name: 'Retroactive Observance Day',
+        startDate: prevWeek.startDate,
+        endDate: prevWeek.startDate,
+        holidayType: 'Public Holiday',
+        scope: 'Global',
+        projectIds: [],
+      },
+    });
+    assert.equal(priorHol.status, 201);
+
+    // Member blocked from creating new work entry on holiday (403 HOLIDAY_BLOCKED)
+    const memberHolBlock = await apiCall(baseUrl, '/api/work-entries', {
+      method: 'POST',
+      cookie: dev1Cookie,
+      body: {
+        projectId: prjAlphaId,
+        workDate: holidayDate,
+        fieldValues: {
+          fld_summary: 'Attempted work on holiday',
+          fld_category: 'Development',
+          fld_status: 'Completed',
+        },
+      },
+    });
+    assert.equal(memberHolBlock.status, 403);
+    assert.equal(memberHolBlock.json.code, 'HOLIDAY_BLOCKED');
+
+    // Member creates an entry on todayStr (Active sprint), retries idempotently, then tries PATCH moving onto holidayDate -> 403
+    const normalEntry = await apiCall(baseUrl, '/api/work-entries', {
+      method: 'POST',
+      cookie: dev1Cookie,
+      body: {
+        projectId: prjAlphaId,
+        workDate: todayStr,
+        idempotencyKey: 'work-idem-1',
+        fieldValues: {
+          fld_summary: 'Valid active sprint engineering work',
+          fld_category: 'Development',
+          fld_status: 'Completed',
+        },
+      },
+    });
+    assert.equal(normalEntry.status, 201);
+
+    // Duplicate retry with same idempotencyKey returns existing entry without creating duplicate
+    const retryWork = await apiCall(baseUrl, '/api/work-entries', {
+      method: 'POST',
+      cookie: dev1Cookie,
+      body: {
+        projectId: prjAlphaId,
+        workDate: todayStr,
+        idempotencyKey: 'work-idem-1',
+        fieldValues: {
+          fld_summary: 'Valid active sprint engineering work',
+          fld_category: 'Development',
+          fld_status: 'Completed',
+        },
+      },
+    });
+    assert.equal(retryWork.status, 201);
+    assert.equal(retryWork.json.workId, normalEntry.json.workId);
+
+    // Member blocked from PATCH moving valid entry onto holidayDate
+    const moveOntoHoliday = await apiCall(
+      baseUrl,
+      `/api/work-entries/${normalEntry.json.workId}`,
+      {
+        method: 'PATCH',
+        cookie: dev1Cookie,
+        body: {
+          workDate: holidayDate,
+          fieldValues: {
+            fld_summary: 'Moved to holiday attempt',
+            fld_category: 'Development',
+            fld_status: 'Completed',
+          },
+        },
+      }
+    );
+    assert.equal(moveOntoHoliday.status, 403);
+    assert.equal(moveOntoHoliday.json.code, 'HOLIDAY_BLOCKED');
+
+    // Admin attempting to log on holiday WITHOUT holidayExceptionReason -> 400
+    const adminNoReason = await apiCall(baseUrl, '/api/work-entries', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        projectId: prjAlphaId,
+        workDate: holidayDate,
+        historicalCorrectionReason: 'Closed sprint adjustment check',
+        fieldValues: {
+          fld_summary: 'Urgent production hotfix deployment',
+          fld_category: 'DevOps / Release',
+          fld_status: 'Completed',
+        },
+      },
+    });
+    assert.equal(adminNoReason.status, 400);
+
+    // Admin logging on holiday WITH holidayExceptionReason succeeds 201 with flags + audit
+    const adminHolidayWork = await apiCall(baseUrl, '/api/work-entries', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        projectId: prjAlphaId,
+        workDate: holidayDate,
+        historicalCorrectionReason: 'Approved holiday release window',
+        holidayExceptionReason: 'Emergency holiday release deployment approved by VP',
+        fieldValues: {
+          fld_summary: 'Deployed critical holiday hotfix',
+          fld_category: 'DevOps / Release',
+          fld_status: 'Completed',
+        },
+      },
+    });
+    assert.equal(adminHolidayWork.status, 201);
+    assert.equal(adminHolidayWork.json.isHolidayException, true);
+    assert.equal(
+      adminHolidayWork.json.holidayExceptionReason,
+      'Emergency holiday release deployment approved by VP'
+    );
+
+    // Verify historical work on prevWeek.startDate remained intact after holiday was added
+    const priyaHistory = await apiCall(
+      baseUrl,
+      `/api/reports/work?startDate=${prevWeek.startDate}&endDate=${prevWeek.startDate}`,
+      { cookie: dev1Cookie }
+    );
+    assert.equal(priyaHistory.status, 200);
+    assert.ok(priyaHistory.json.totalCount >= 1);
+    assert.ok(
+      priyaHistory.json.rows[0].holidayNames.includes('Retroactive Observance Day')
+    );
+
+    // Verify Admin holiday exception row appears in reports with exception flag & audit log
+    const holReport = await apiCall(
+      baseUrl,
+      `/api/reports/work?startDate=${holidayDate}&endDate=${holidayDate}`,
+      { cookie: adminCookie }
+    );
+    assert.equal(holReport.status, 200);
+    const excRow = holReport.json.rows.find(
+      (r: any) => r.workId === adminHolidayWork.json.workId
+    );
+    assert.ok(excRow);
+    assert.equal(excRow.isHolidayException, true);
+    assert.equal(
+      excRow.holidayExceptionReason,
+      'Emergency holiday release deployment approved by VP'
+    );
+
+    const logsBoot = await apiCall(baseUrl, '/api/bootstrap', {
+      cookie: superCookie,
+    });
+    assert.equal(logsBoot.status, 200);
+    assert.ok(
+      logsBoot.json.auditLogs.some(
+        (l: any) =>
+          l.action === 'HOLIDAY_WORK_EXCEPTION_LOGGED' &&
+          l.entityId === adminHolidayWork.json.workId
+      )
+    );
   });
 });

@@ -5,6 +5,7 @@ import {
   getAllRelevantHolidaysForDate,
   getDateTimePartsInTimezone,
   getDefaultSummarySprints,
+  getHolidaysForDate,
   getSprintForDate,
   getWorkingWeekBounds,
   isValidIsoDate,
@@ -47,9 +48,17 @@ import { nextEntityId } from './store';
 
 export class ServiceError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  details?: Record<string, unknown>;
+  constructor(
+    status: number,
+    message: string,
+    options?: { code?: string; details?: Record<string, unknown> }
+  ) {
     super(message);
     this.status = status;
+    this.code = options?.code;
+    this.details = options?.details;
   }
 }
 
@@ -212,9 +221,14 @@ export function validateWorkDateAndSprintRules(params: {
   workDate: string;
   sprintId?: string;
   historicalCorrectionReason?: string;
+  holidayExceptionReason?: string;
+  existingHolidayExceptionReason?: string;
 }): {
   resolvedSprintId?: string;
   requiresHistoricalAudit: boolean;
+  isHolidayException: boolean;
+  holidayNames: string[];
+  resolvedHolidayExceptionReason?: string;
 } {
   const {
     draft,
@@ -223,6 +237,8 @@ export function validateWorkDateAndSprintRules(params: {
     workDate,
     sprintId,
     historicalCorrectionReason,
+    holidayExceptionReason,
+    existingHolidayExceptionReason,
   } = params;
 
   const timezone = draft.systemSettings.timezone || 'Asia/Kolkata';
@@ -248,6 +264,36 @@ export function validateWorkDateAndSprintRules(params: {
         'Work date cannot be more than 7 days in the future.'
       );
     }
+  }
+
+  const holidaysOnDate = getHolidaysForDate(draft.holidays, workDate, projectId);
+  const holidayNames = holidaysOnDate.map((h) => h.name);
+  let isHolidayException = false;
+  let resolvedHolidayExceptionReason: string | undefined;
+
+  if (holidaysOnDate.length > 0) {
+    if (actor.role === 'MEMBER' || !isAdminForProject) {
+      throw new ServiceError(
+        403,
+        `Work logging is disabled on configured holiday (${holidayNames.join(
+          ', '
+        )}) for ${workDate}. Contact an authorized Admin if a holiday work exception is required.`,
+        { code: 'HOLIDAY_BLOCKED', details: { holidayNames } }
+      );
+    }
+    const effectiveHolidayReason =
+      holidayExceptionReason?.trim() || existingHolidayExceptionReason?.trim() || '';
+    if (effectiveHolidayReason.length < 5) {
+      throw new ServiceError(
+        400,
+        `A holiday work exception reason (at least 5 characters) is required when logging or updating work on holiday (${holidayNames.join(
+          ', '
+        )}) for ${workDate}.`,
+        { code: 'HOLIDAY_EXCEPTION_REASON_REQUIRED', details: { holidayNames } }
+      );
+    }
+    isHolidayException = true;
+    resolvedHolidayExceptionReason = effectiveHolidayReason;
   }
 
   let effectiveSprint = sprintId
@@ -308,6 +354,9 @@ export function validateWorkDateAndSprintRules(params: {
   return {
     resolvedSprintId: effectiveSprint?.sprintId,
     requiresHistoricalAudit,
+    isHolidayException,
+    holidayNames,
+    resolvedHolidayExceptionReason,
   };
 }
 
@@ -1105,6 +1154,9 @@ export interface WorkReportRow {
   createdByRole: string;
   isAdminAttributed: boolean;
   historicalCorrectionReason?: string;
+  isHolidayException?: boolean;
+  holidayExceptionReason?: string;
+  holidayNames?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -1243,6 +1295,11 @@ export function queryWorkReports(
       createdByRole: w.createdByRole || 'MEMBER',
       isAdminAttributed: isAttributed,
       historicalCorrectionReason: w.historicalCorrectionReason,
+      isHolidayException: Boolean(w.isHolidayException),
+      holidayExceptionReason: w.holidayExceptionReason,
+      holidayNames: getHolidaysForDate(store.holidays, w.workDate, w.projectId).map(
+        (h) => h.name
+      ),
       createdAt: w.createdAt,
       updatedAt: w.updatedAt,
     };

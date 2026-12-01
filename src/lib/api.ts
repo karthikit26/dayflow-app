@@ -3,10 +3,13 @@ import {
   getDefaultSummarySprints,
   getNextWorkingWeek,
   getPreviousWorkingWeek,
+  getSprintWorkingWeekKey,
   getWorkingWeekBounds,
   getWorkingWeekDates,
   isWeekendDate,
+  normalizeSprintName,
   shiftIsoDate,
+  suggestSprintSchedule,
   type DayClassification,
   type UserDayAvailability,
 } from '../../shared/workCalendar';
@@ -44,10 +47,13 @@ export {
   getDefaultSummarySprints,
   getNextWorkingWeek,
   getPreviousWorkingWeek,
+  getSprintWorkingWeekKey,
   getWorkingWeekBounds,
   getWorkingWeekDates,
   isWeekendDate,
+  normalizeSprintName,
   shiftIsoDate,
+  suggestSprintSchedule,
 };
 export type { DayClassification, UserDayAvailability };
 
@@ -137,6 +143,9 @@ export interface WorkReportRow {
   createdByRole: string;
   isAdminAttributed: boolean;
   historicalCorrectionReason?: string;
+  isHolidayException?: boolean;
+  holidayExceptionReason?: string;
+  holidayNames?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -183,10 +192,32 @@ export interface SummaryApiResponse {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  existingSprint?: SprintOverviewSummary;
+  holidayNames?: string[];
+
+  constructor(
+    status: number,
+    message: string,
+    extras?: {
+      code?: string;
+      existingSprint?: SprintOverviewSummary;
+      holidayNames?: string[];
+    }
+  ) {
     super(message);
     this.status = status;
+    this.code = extras?.code;
+    this.existingSprint = extras?.existingSprint;
+    this.holidayNames = extras?.holidayNames;
   }
+}
+
+export function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export async function apiRequest<T>(
@@ -229,14 +260,30 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    const obj =
+      data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
     const msg =
-      (data &&
-      typeof data === 'object' &&
-      'error' in data &&
-      typeof (data as { error?: unknown }).error === 'string'
-        ? (data as { error: string }).error
-        : null) || `Request failed (${res.status})`;
-    throw new ApiError(res.status, msg);
+      (obj && typeof obj.error === 'string' ? obj.error : null) ||
+      `Request failed (${res.status})`;
+    const code = obj && typeof obj.code === 'string' ? obj.code : undefined;
+    const details =
+      obj && obj.details && typeof obj.details === 'object'
+        ? (obj.details as Record<string, unknown>)
+        : undefined;
+    const existingSprint = (
+      (obj?.existingSprint && typeof obj.existingSprint === 'object'
+        ? obj.existingSprint
+        : details?.existingSprint) as SprintOverviewSummary | undefined
+    );
+    const holidayNames = Array.isArray(details?.holidayNames)
+      ? (details.holidayNames as string[])
+      : undefined;
+
+    throw new ApiError(res.status, msg, {
+      code,
+      existingSprint,
+      holidayNames,
+    });
   }
 
   return data as T;
@@ -312,6 +359,26 @@ export function resumeSprint(
   return apiRequest<SprintOverviewSummary>(`/api/sprints/${sprintId}/resume`, {
     method: 'POST',
     body: JSON.stringify({ reason: reason || '' }),
+  });
+}
+
+export function cloneSprint(
+  sprintId: string,
+  payload: {
+    projectId?: string;
+    name?: string;
+    sprintNumber?: number;
+    financialYear?: string;
+    startDate?: string;
+    endDate?: string;
+    objective?: string;
+    status?: 'Scheduled' | 'Active';
+    idempotencyKey?: string;
+  }
+): Promise<SprintOverviewSummary> {
+  return apiRequest<SprintOverviewSummary>(`/api/sprints/${sprintId}/clone`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

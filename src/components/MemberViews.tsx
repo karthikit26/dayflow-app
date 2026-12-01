@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Edit3,
@@ -23,7 +22,6 @@ import {
 } from '../../shared/workCalendar';
 import {
   apiRequest,
-  formatUtcInTimezone,
   getEntryFieldsFromBootstrap,
   isHttpUrl,
   revokeOtherSessions,
@@ -99,7 +97,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
   const activeDate = selectedDate || data.todayInTz;
 
   const [previewEntries, setPreviewEntries] = useState<WorkEntry[]>([]);
-  const [previewSubmitted, setPreviewSubmitted] = useState(false);
 
   const myAllEntries = isPreviewMode
     ? previewEntries
@@ -120,29 +117,8 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
     [myAllEntries, activeDate]
   );
 
-  const submission = isPreviewMode
-    ? previewSubmitted
-      ? {
-          submissionId: 'PREVIEW-SUB',
-          userId: data.currentUser.userId,
-          workDate: activeDate,
-          entryCount: previewEntries.length,
-          status: 'Submitted' as const,
-          submittedBy: data.currentUser.email,
-          submittedAt: new Date().toISOString(),
-          correctionHistory: [],
-        }
-      : undefined
-    : data.dailySubmissions.find(
-        (s) => s.userId === data.currentUser.userId && s.workDate === activeDate
-      );
-
-  const isMarkedComplete = submission?.status === 'Submitted';
-
   const [showForm, setShowForm] = useState(false);
   const [editingEntry, setEditingEntry] = useState<WorkEntry | null>(null);
-  const [showCompletePanel, setShowCompletePanel] = useState(false);
-  const [noWorkReason, setNoWorkReason] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<WorkEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -151,7 +127,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
     if (quickAddNonce > 0) {
       setEditingEntry(null);
       setShowForm(true);
-      setShowCompletePanel(false);
       setError(null);
     }
   }, [quickAddNonce]);
@@ -168,11 +143,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
   // Build authoritative Monday–Friday working week strip
   const weekDays = useMemo(() => {
     const monFriDates = getWorkingWeekDates(activeDate);
-    const subByDate = new Map(
-      data.dailySubmissions
-        .filter((s) => s.userId === data.currentUser.userId)
-        .map((s) => [s.workDate, s.status])
-    );
 
     return monFriDates.map((dateStr) => {
       const count = myAllEntries.filter(
@@ -181,10 +151,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
           (!activeProjectId || w.projectId === activeProjectId)
       ).length;
       const isFuture = dateStr > data.todayInTz;
-      const status =
-        isPreviewMode && dateStr === activeDate && previewSubmitted
-          ? 'Submitted'
-          : subByDate.get(dateStr) || 'Open';
       const holidaysOnDay = getHolidaysForDate(
         data.holidays,
         dateStr,
@@ -199,7 +165,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         dateStr,
         ...formatShortDayHeader(dateStr),
         count,
-        status,
         isFuture,
         isToday: dateStr === data.todayInTz,
         holidayName: holidaysOnDay[0]?.name || '',
@@ -208,15 +173,12 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
     });
   }, [
     activeDate,
-    data.dailySubmissions,
     data.currentUser.userId,
     data.todayInTz,
     data.holidays,
     data.leaves,
     myAllEntries,
     activeProjectId,
-    isPreviewMode,
-    previewSubmitted,
   ]);
 
   // Day status distribution metrics
@@ -314,7 +276,9 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
           ? prev.map((p) => (p.workId === editingEntry.workId ? sim : p))
           : [sim, ...prev]
       );
-      setShowForm(false);
+      if (!extra?.addAnother) {
+        setShowForm(false);
+      }
       setEditingEntry(null);
       onToast(
         'info',
@@ -333,6 +297,7 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
             fieldValues,
             relatedWorkId: relatedWorkId || null,
             historicalCorrectionReason: extra?.historicalCorrectionReason,
+            holidayExceptionReason: extra?.holidayExceptionReason,
           }),
         });
         onToast('success', 'Work entry updated.');
@@ -345,6 +310,8 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
             fieldValues,
             relatedWorkId,
             historicalCorrectionReason: extra?.historicalCorrectionReason,
+            holidayExceptionReason: extra?.holidayExceptionReason,
+            idempotencyKey: extra?.idempotencyKey,
           }),
         });
         onToast('success', 'Work entry saved.');
@@ -352,7 +319,9 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
       if (targetWorkDate !== activeDate) {
         onSelectDate(targetWorkDate);
       }
-      setShowForm(false);
+      if (!extra?.addAnother) {
+        setShowForm(false);
+      }
       setEditingEntry(null);
       await onRefresh();
     } catch (err) {
@@ -360,6 +329,7 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         err instanceof Error ? err.message : 'Failed to save work entry';
       setError(msg);
       onToast('error', msg);
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -389,47 +359,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
       setError(msg);
       onToast('error', msg);
       setDeleteTarget(null);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCompleteDay = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    if (isPreviewMode) {
-      const minLen = data.systemSettings.minNoWorkReasonLength || 10;
-      if (totalDayEntriesCount === 0 && noWorkReason.trim().length < minLen) {
-        setError(
-          `Provide at least one simulated entry or a no-work reason (${minLen}+ chars).`
-        );
-        return;
-      }
-      setPreviewSubmitted(true);
-      setShowCompletePanel(false);
-      onToast('info', 'Preview Mode: Daily submission workflow validated.');
-      return;
-    }
-
-    setBusy(true);
-    try {
-      await apiRequest('/api/submissions/complete-day', {
-        method: 'POST',
-        body: JSON.stringify({
-          workDate: activeDate,
-          noWorkReason: totalDayEntriesCount === 0 ? noWorkReason : '',
-        }),
-      });
-      setShowCompletePanel(false);
-      setNoWorkReason('');
-      onToast('success', `Daily submission completed for ${activeDate}.`);
-      await onRefresh();
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Complete Day validation failed';
-      setError(msg);
-      onToast('error', msg);
     } finally {
       setBusy(false);
     }
@@ -472,7 +401,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
             onClick={() => {
               setEditingEntry(null);
               setShowForm(true);
-              setShowCompletePanel(false);
               setError(null);
             }}
             className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-blue-800 whitespace-nowrap shrink-0"
@@ -480,21 +408,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
             <Plus className="h-4 w-4" />
             <span>Add Work</span>
           </button>
-
-          {!isMarkedComplete && (
-            <button
-              type="button"
-              onClick={() => {
-                setShowCompletePanel(!showCompletePanel);
-                setShowForm(false);
-                setError(null);
-              }}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
-            >
-              <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-              <span>Complete Day (Optional)</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -585,20 +498,15 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
                     {day.weekday}
                   </span>
                   {day.holidayName ? (
-                    <span className="font-mono text-[10px] font-semibold text-sky-700">
+                    <span
+                      title={day.holidayName}
+                      className="font-mono text-[10px] font-semibold text-sky-700"
+                    >
                       Hol
                     </span>
                   ) : day.hasLeave ? (
                     <span className="font-mono text-[10px] font-semibold text-indigo-700">
                       Leave
-                    </span>
-                  ) : day.status === 'Submitted' ? (
-                    <span className="font-mono text-[10px] font-semibold text-emerald-700">
-                      Done
-                    </span>
-                  ) : day.status === 'Reopened' ? (
-                    <span className="font-mono text-[10px] font-semibold text-amber-700">
-                      Reopen
                     </span>
                   ) : null}
                 </div>
@@ -616,24 +524,12 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         </div>
       </section>
 
-      {/* Submission Status & Day Momentum Breakdown */}
-      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs space-y-3">
+      {/* Day Activity Summary */}
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-4 text-sm">
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-medium text-slate-500">
-              Daily Submission:
-            </span>
-            <StatusText status={submission?.status || 'Pending'} />
-            {submission?.submittedAt && (
-              <span className="text-xs text-slate-500">
-                Submitted{' '}
-                {formatUtcInTimezone(
-                  submission.submittedAt,
-                  data.systemSettings.timezone
-                )}
-              </span>
-            )}
-          </div>
+          <span className="text-xs font-medium text-slate-600">
+            Entries for <span className="font-mono text-slate-900">{activeDate}</span>
+          </span>
           <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums">
             <span className="text-slate-700">
               {totalDayEntriesCount} total
@@ -686,6 +582,9 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
           <strong>
             {activeDateHolidays.map((h) => h.name).join(', ')}
           </strong>
+          {data.currentUser.role === 'MEMBER' || isPreviewMode
+            ? ' · Work logging is disabled on holidays.'
+            : ' · Admin Holiday Work Exception reason required to log work.'}
         </div>
       )}
 
@@ -704,21 +603,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         </div>
       )}
 
-      {submission?.status === 'Reopened' && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          Report reopened by {submission.reopenedBy}: {submission.reopenReason}.
-        </div>
-      )}
-
-      {isMarkedComplete && (
-        <div className="flex items-center gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-900">
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
-          <span>
-            Daily summary completed for {activeDate}. You can continue adding or updating unlocked entries within backdate and sprint policies.
-          </span>
-        </div>
-      )}
-
       {error && (
         <div
           role="alert"
@@ -726,59 +610,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
         >
           {error}
         </div>
-      )}
-
-      {showCompletePanel && !isMarkedComplete && (
-        <form
-          onSubmit={handleCompleteDay}
-          className="rounded-xl border border-slate-300 bg-white p-6 shadow-sm space-y-4"
-        >
-          <h2 className="font-display text-base font-semibold text-slate-900">
-            Complete Daily Submission ({activeDate})
-          </h2>
-          {totalDayEntriesCount > 0 ? (
-            <p className="text-sm text-slate-600">
-              You have {totalDayEntriesCount} recorded work{' '}
-              {totalDayEntriesCount === 1 ? 'entry' : 'entries'} across your
-              projects today. Completing the day records your daily check-in while keeping future edits available within sprint policy.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              <p className="text-sm text-slate-600">
-                No work entries recorded for {activeDate}. Provide a clear
-                no-work reason (minimum{' '}
-                {data.systemSettings.minNoWorkReasonLength} characters) to
-                record a daily check-in.
-              </p>
-              <textarea
-                rows={3}
-                required
-                minLength={data.systemSettings.minNoWorkReasonLength}
-                value={noWorkReason}
-                onChange={(e) => setNoWorkReason(e.target.value)}
-                placeholder="Reason for no work entries today (e.g., approved leave, holiday, training)..."
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-          )}
-
-          <div className="flex items-center justify-end gap-3 pt-2">
-            <button
-              type="button"
-              onClick={() => setShowCompletePanel(false)}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60"
-            >
-              {busy ? 'Submitting...' : 'Confirm & Complete Day'}
-            </button>
-          </div>
-        </form>
       )}
 
       {showForm && (
@@ -824,8 +655,7 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
               .
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Click “Add Work” to select a project and record activities, or use
-              “Complete Day” if no work was performed.
+              Click “Add Work” to select a project and record your activity for {activeDate}.
             </p>
           </div>
         ) : (
@@ -879,6 +709,11 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
+                      {entry.isHolidayException && (
+                        <span className="text-[11px] font-medium text-sky-700">
+                          Holiday Exception
+                        </span>
+                      )}
                       {entry.isAdminAttributed && (
                         <span className="text-[11px] font-medium text-blue-700">
                           Logged by Admin
@@ -891,7 +726,6 @@ export const MyWorkScreen: React.FC<MemberViewProps> = ({
                           onClick={() => {
                             setEditingEntry(entry);
                             setShowForm(true);
-                            setShowCompletePanel(false);
                           }}
                           className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
                           title="Edit entry"
@@ -978,11 +812,6 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
 
   const myEntries = data.workEntries.filter(
     (w) => w.userId === data.currentUser.userId
-  );
-  const subMap = new Map(
-    data.dailySubmissions
-      .filter((s) => s.userId === data.currentUser.userId)
-      .map((s) => [s.workDate, s])
   );
 
   const filtered = myEntries.filter((w) => {
@@ -1071,13 +900,11 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
                 <th className="px-4 py-3 font-medium">Work Summary &amp; Fields</th>
                 <th className="px-4 py-3 font-medium">Work Status</th>
                 <th className="px-4 py-3 font-medium">ADO Reference</th>
-                <th className="px-4 py-3 font-medium">Day Submission</th>
                 <th className="px-4 py-3 font-medium">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map((entry) => {
-                const sub = subMap.get(entry.workDate);
                 const fields = getEntryFieldsFromBootstrap(data, entry);
 
                 return (
@@ -1147,9 +974,6 @@ export const MyHistoryScreen: React.FC<MemberViewProps> = ({
                       ) : (
                         <span className="text-slate-400">—</span>
                       )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <StatusText status={sub?.status || 'Pending'} />
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <button

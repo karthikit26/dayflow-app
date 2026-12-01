@@ -7,8 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
   getSprintEndBoundaryUtcIso,
+  getSprintWorkingWeekKey,
   getWorkingWeekBounds,
+  normalizeSprintName,
   normalizeSprintStatusValue,
+  suggestSprintSchedule,
 } from './shared/workCalendar';
 import {
   clearSessionCookie,
@@ -100,6 +103,7 @@ import {
   reopenDaySchema,
   reportPreferenceSchema,
   settingsUpdateSchema,
+  sprintCloneSchema,
   sprintCreateSchema,
   sprintPauseSchema,
   sprintUpdateSchema,
@@ -125,6 +129,7 @@ import type {
   ProjectInvitation,
   ProjectMembership,
   SemanticWorkStatus,
+  Sprint,
   SprintStatus,
   UserReportPreference,
   WorkFieldDefinition,
@@ -222,6 +227,91 @@ export function createApiApp(repository: IDataRepository) {
 
   const requireAuth = createRequireAuth(repository);
   const authRateLimit = rateLimit(40, 60_000, 'auth');
+
+  // Serialized idempotency cache checked/written inside repository.mutate()
+  const idempotencyCache = new Map<
+    string,
+    { status: number; payload: unknown; createdAtMs: number }
+  >();
+  const IDEMPOTENCY_TTL_MS = 15 * 60_000;
+  function getCachedIdempotentResult<T>(
+    key: string | undefined
+  ): { status: number; payload: T } | null {
+    if (!key) return null;
+    const hit = idempotencyCache.get(key);
+    if (!hit) return null;
+    if (Date.now() - hit.createdAtMs > IDEMPOTENCY_TTL_MS) {
+      idempotencyCache.delete(key);
+      return null;
+    }
+    return { status: hit.status, payload: hit.payload as T };
+  }
+  function setCachedIdempotentResult(
+    key: string | undefined,
+    status: number,
+    payload: unknown
+  ): void {
+    if (!key) return;
+    if (idempotencyCache.size >= 500) {
+      const oldest = idempotencyCache.keys().next().value;
+      if (oldest) idempotencyCache.delete(oldest);
+    }
+    idempotencyCache.set(key, { status, payload, createdAtMs: Date.now() });
+  }
+
+  function assertNoDuplicateSprintInProject(
+    sprints: Sprint[],
+    candidate: {
+      projectId: string;
+      name: string;
+      startDate: string;
+      endDate: string;
+      excludeSprintId?: string;
+    }
+  ): void {
+    const candWeekKey = getSprintWorkingWeekKey(
+      candidate.projectId,
+      candidate.startDate
+    );
+    const candNormName = normalizeSprintName(candidate.name);
+    for (const s of sprints) {
+      if (s.projectId !== candidate.projectId || s.status === 'Archived') continue;
+      if (candidate.excludeSprintId && s.sprintId === candidate.excludeSprintId) {
+        continue;
+      }
+      if (
+        s.startDate === candidate.startDate &&
+        s.endDate === candidate.endDate
+      ) {
+        throw new ServiceError(
+          409,
+          `A sprint ("${s.name}") for ${candidate.startDate} to ${candidate.endDate} already exists in this project.`,
+          { code: 'DUPLICATE_SPRINT', details: { existingSprint: s } }
+        );
+      }
+      if (getSprintWorkingWeekKey(s.projectId, s.startDate) === candWeekKey) {
+        throw new ServiceError(
+          409,
+          `A sprint ("${s.name}") already exists for this Mon–Fri working week (${s.startDate} to ${s.endDate}).`,
+          { code: 'DUPLICATE_SPRINT', details: { existingSprint: s } }
+        );
+      }
+      if (s.startDate <= candidate.endDate && s.endDate >= candidate.startDate) {
+        throw new ServiceError(
+          409,
+          `Sprint dates overlap existing sprint "${s.name}" (${s.startDate} to ${s.endDate}) in this project.`,
+          { code: 'DUPLICATE_SPRINT', details: { existingSprint: s } }
+        );
+      }
+      if (normalizeSprintName(s.name) === candNormName) {
+        throw new ServiceError(
+          409,
+          `A sprint named "${s.name}" already exists in this project.`,
+          { code: 'DUPLICATE_SPRINT', details: { existingSprint: s } }
+        );
+      }
+    }
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -1446,9 +1536,19 @@ export function createApiApp(repository: IDataRepository) {
         relatedWorkId,
         targetUserId,
         historicalCorrectionReason,
+        holidayExceptionReason,
+        idempotencyKey,
       } = parsed.data;
+      const scopedIdemKey = idempotencyKey
+        ? `${actor.userId}::work_create::${idempotencyKey}`
+        : undefined;
 
       const created = await repository.mutate((draft) => {
+        const cached = getCachedIdempotentResult(scopedIdemKey);
+        if (cached) {
+          return cached.payload;
+        }
+
         const project = draft.projects.find((p) => p.projectId === projectId);
         if (!project) throw new ServiceError(404, 'Selected project does not exist.');
         if (project.status !== 'Active') {
@@ -1490,15 +1590,21 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(400, err instanceof Error ? err.message : 'Validation failed');
         }
 
-        const { resolvedSprintId, requiresHistoricalAudit } =
-          validateWorkDateAndSprintRules({
-            draft,
-            actor,
-            projectId,
-            workDate,
-            sprintId: validated.sprintId,
-            historicalCorrectionReason,
-          });
+        const {
+          resolvedSprintId,
+          requiresHistoricalAudit,
+          isHolidayException,
+          holidayNames,
+          resolvedHolidayExceptionReason,
+        } = validateWorkDateAndSprintRules({
+          draft,
+          actor,
+          projectId,
+          workDate,
+          sprintId: validated.sprintId,
+          historicalCorrectionReason,
+          holidayExceptionReason,
+        });
 
         const nowIso = new Date().toISOString();
         const workId = nextEntityId(
@@ -1530,6 +1636,8 @@ export function createApiApp(repository: IDataRepository) {
           createdByRole: actor.role,
           isAdminAttributed,
           historicalCorrectionReason: historicalCorrectionReason || undefined,
+          isHolidayException: isHolidayException || undefined,
+          holidayExceptionReason: resolvedHolidayExceptionReason,
           createdAt: nowIso,
           updatedAt: nowIso,
         };
@@ -1539,7 +1647,9 @@ export function createApiApp(repository: IDataRepository) {
           actorId: actor.userId,
           actorEmail: actor.email,
           actorRole: actor.role,
-          action: isAdminAttributed
+          action: isHolidayException
+            ? 'HOLIDAY_WORK_EXCEPTION_LOGGED'
+            : isAdminAttributed
             ? 'ADMIN_WORK_ENTRY_CREATED'
             : requiresHistoricalAudit
             ? 'HISTORICAL_WORK_ENTRY_CREATED'
@@ -1547,9 +1657,12 @@ export function createApiApp(repository: IDataRepository) {
           entityType: 'WorkEntry',
           entityId: entry.workId,
           projectId,
-          newValue: entry,
+          newValue: isHolidayException
+            ? { ...entry, holidayNames }
+            : entry,
         });
 
+        setCachedIdempotentResult(scopedIdemKey, 201, entry);
         return entry;
       });
 
@@ -1606,15 +1719,24 @@ export function createApiApp(repository: IDataRepository) {
           throw new ServiceError(400, err instanceof Error ? err.message : 'Validation failed');
         }
 
-        const { resolvedSprintId, requiresHistoricalAudit } =
-          validateWorkDateAndSprintRules({
-            draft,
-            actor,
-            projectId: entry.projectId,
-            workDate: nextWorkDate,
-            sprintId: validated.sprintId ?? entry.sprintId,
-            historicalCorrectionReason: parsed.data.historicalCorrectionReason,
-          });
+        const {
+          resolvedSprintId,
+          requiresHistoricalAudit,
+          isHolidayException,
+          holidayNames,
+          resolvedHolidayExceptionReason,
+        } = validateWorkDateAndSprintRules({
+          draft,
+          actor,
+          projectId: entry.projectId,
+          workDate: nextWorkDate,
+          sprintId: validated.sprintId ?? entry.sprintId,
+          historicalCorrectionReason: parsed.data.historicalCorrectionReason,
+          holidayExceptionReason: parsed.data.holidayExceptionReason,
+          existingHolidayExceptionReason: entry.isHolidayException
+            ? entry.holidayExceptionReason
+            : undefined,
+        });
 
         const previous = structuredClone(entry);
         entry.workDate = nextWorkDate;
@@ -1631,21 +1753,31 @@ export function createApiApp(repository: IDataRepository) {
         if (parsed.data.historicalCorrectionReason) {
           entry.historicalCorrectionReason = parsed.data.historicalCorrectionReason;
         }
+        if (isHolidayException) {
+          entry.isHolidayException = true;
+          entry.holidayExceptionReason = resolvedHolidayExceptionReason;
+        } else {
+          entry.isHolidayException = undefined;
+          entry.holidayExceptionReason = undefined;
+        }
         entry.updatedAt = new Date().toISOString();
 
         appendAudit(draft, {
           actorId: actor.userId,
           actorEmail: actor.email,
           actorRole: actor.role,
-          action:
-            entry.userId !== actor.userId || requiresHistoricalAudit
-              ? 'ADMIN_WORK_ENTRY_CORRECTED'
-              : 'WORK_ENTRY_UPDATED',
+          action: isHolidayException
+            ? 'HOLIDAY_WORK_EXCEPTION_LOGGED'
+            : entry.userId !== actor.userId || requiresHistoricalAudit
+            ? 'ADMIN_WORK_ENTRY_CORRECTED'
+            : 'WORK_ENTRY_UPDATED',
           entityType: 'WorkEntry',
           entityId: entry.workId,
           projectId: entry.projectId,
           previousValue: previous,
-          newValue: structuredClone(entry),
+          newValue: isHolidayException
+            ? { ...structuredClone(entry), holidayNames }
+            : structuredClone(entry),
         });
 
         return entry;
@@ -1917,27 +2049,29 @@ export function createApiApp(repository: IDataRepository) {
       if (input.endDate < input.startDate) {
         throw new ServiceError(400, 'Sprint end date cannot precede start date.');
       }
+      const scopedIdemKey = input.idempotencyKey
+        ? `${admin.userId}::sprint_create::${input.idempotencyKey}`
+        : undefined;
 
       const created = await repository.mutate((draft) => {
+        const cached = getCachedIdempotentResult(scopedIdemKey);
+        if (cached) {
+          return cached.payload;
+        }
+
         if (!canManageProject(draft, admin, input.projectId)) {
           throw new ServiceError(
             403,
             'You do not have Project Admin permission to create sprints for this project.'
           );
         }
-        const duplicateBoundary = draft.sprints.some(
-          (s) =>
-            s.projectId === input.projectId &&
-            s.startDate === input.startDate &&
-            s.endDate === input.endDate &&
-            s.status !== 'Archived'
-        );
-        if (duplicateBoundary) {
-          throw new ServiceError(
-            409,
-            `A sprint for ${input.startDate} to ${input.endDate} already exists in this project.`
-          );
-        }
+
+        assertNoDuplicateSprintInProject(draft.sprints, {
+          projectId: input.projectId,
+          name: input.name,
+          startDate: input.startDate,
+          endDate: input.endDate,
+        });
 
         const nowIso = new Date().toISOString();
         const sprintId = nextEntityId(
@@ -1960,11 +2094,13 @@ export function createApiApp(repository: IDataRepository) {
           sConfig
         );
 
-        const sprint = {
+        const sprint: Sprint = {
           sprintId,
           projectId: input.projectId,
           name: input.name,
-          objective: input.objective,
+          objective:
+            input.objective.trim() ||
+            `Weekly delivery and milestone execution (${input.startDate} to ${input.endDate}).`,
           startDate: input.startDate,
           endDate: input.endDate,
           status: normalizeSprintStatusValue(input.status) as SprintStatus,
@@ -1989,9 +2125,140 @@ export function createApiApp(repository: IDataRepository) {
           projectId: input.projectId,
           newValue: sprint,
         });
+        setCachedIdempotentResult(scopedIdemKey, 201, sprint);
         return sprint;
       });
       res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/sprints/:sprintId/clone', requireAuth, requireAdminOrSuperAdmin, async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const admin = req.authMember!;
+      const sourceSprintId = String(req.params.sprintId);
+      const parsed = sprintCloneSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        throw new ServiceError(400, parsed.error.issues[0]?.message || 'Invalid sprint clone payload');
+      }
+      const input = parsed.data;
+      const scopedIdemKey = input.idempotencyKey
+        ? `${admin.userId}::sprint_clone::${sourceSprintId}::${input.idempotencyKey}`
+        : undefined;
+
+      const cloned = await repository.mutate((draft) => {
+        const cached = getCachedIdempotentResult(scopedIdemKey);
+        if (cached) {
+          return cached.payload;
+        }
+
+        const sourceSprint = draft.sprints.find((s) => s.sprintId === sourceSprintId);
+        if (!sourceSprint) {
+          throw new ServiceError(404, 'Source sprint not found.');
+        }
+        if (!canManageProject(draft, admin, sourceSprint.projectId)) {
+          throw new ServiceError(
+            403,
+            'You do not have Project Admin permission to clone sprints for this project.'
+          );
+        }
+
+        const timezone = draft.systemSettings.timezone || 'Asia/Kolkata';
+        const todayInTz = getDateTimePartsInTimezone(new Date(), timezone).dateStr;
+        const sConfig = {
+          ...DEFAULT_SPRINT_CONFIG,
+          ...(draft.systemSettings.sprintConfig || {}),
+        };
+
+        const suggested = suggestSprintSchedule({
+          sprints: draft.sprints,
+          projectId: sourceSprint.projectId,
+          todayStr: todayInTz,
+          config: sConfig,
+          sourceSprint,
+        });
+
+        const startDate = input.startDate || suggested.startDate;
+        const endDate = input.endDate || suggested.endDate;
+        if (endDate < startDate) {
+          throw new ServiceError(400, 'Sprint end date cannot precede start date.');
+        }
+
+        const nextNumInfo = computeNextSprintNumberForProject(
+          draft.sprints.filter((s) => s.projectId === sourceSprint.projectId),
+          startDate,
+          sConfig
+        );
+
+        const name = (input.name || suggested.name).trim();
+        const objective =
+          input.objective !== undefined
+            ? input.objective.trim() ||
+              `Weekly delivery and milestone execution (${startDate} to ${endDate}).`
+            : sourceSprint.objective;
+
+        assertNoDuplicateSprintInProject(draft.sprints, {
+          projectId: sourceSprint.projectId,
+          name,
+          startDate,
+          endDate,
+        });
+
+        const nowIso = new Date().toISOString();
+        const newSprintId = nextEntityId(
+          draft,
+          'sprint',
+          'SPR',
+          draft.sprints.map((s) => s.sprintId),
+          3
+        );
+
+        const safeInitialStatus: 'Scheduled' | 'Active' =
+          input.status === 'Active' || input.status === 'Scheduled'
+            ? input.status
+            : suggested.status;
+
+        const newSprint: Sprint = {
+          sprintId: newSprintId,
+          projectId: sourceSprint.projectId,
+          name,
+          objective,
+          startDate,
+          endDate,
+          status: safeInitialStatus,
+          sprintNumber: input.sprintNumber ?? nextNumInfo.sprintNumber,
+          financialYear: input.financialYear ?? nextNumInfo.financialYear,
+          isAutoGenerated: false,
+          configVersion: draft.systemSettings.calendarConfigVersion || 1,
+          pauseHistory: [],
+          modificationHistory: [],
+          createdBy: admin.email,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        draft.sprints.unshift(newSprint);
+        appendAudit(draft, {
+          actorId: admin.userId,
+          actorEmail: admin.email,
+          actorRole: admin.role,
+          action: 'SPRINT_CLONED',
+          entityType: 'Sprint',
+          entityId: newSprintId,
+          projectId: sourceSprint.projectId,
+          newValue: {
+            ...newSprint,
+            clonedFromSprintId: sourceSprint.sprintId,
+            clonedFromSprintName: sourceSprint.name,
+          },
+        });
+
+        setCachedIdempotentResult(scopedIdemKey, 201, newSprint);
+        return newSprint;
+      });
+
+      res.status(201).json(cloned);
     } catch (err) {
       next(err);
     }
@@ -2017,10 +2284,25 @@ export function createApiApp(repository: IDataRepository) {
           );
         }
 
+        const nextName = patch.name ?? sprint.name;
         const nextStart = patch.startDate ?? sprint.startDate;
         const nextEnd = patch.endDate ?? sprint.endDate;
         if (nextEnd < nextStart) {
           throw new ServiceError(400, 'Sprint end date cannot precede start date.');
+        }
+
+        if (
+          patch.name !== undefined ||
+          patch.startDate !== undefined ||
+          patch.endDate !== undefined
+        ) {
+          assertNoDuplicateSprintInProject(draft.sprints, {
+            projectId: sprint.projectId,
+            name: nextName,
+            startDate: nextStart,
+            endDate: nextEnd,
+            excludeSprintId: sprintId,
+          });
         }
 
         const prev = structuredClone(sprint);
@@ -4259,7 +4541,11 @@ export function createApiApp(repository: IDataRepository) {
 
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ServiceError) {
-      res.status(err.status).json({ error: err.message });
+      res.status(err.status).json({
+        error: err.message,
+        ...(err.code ? { code: err.code } : {}),
+        ...(err.details ? err.details : {}),
+      });
       return;
     }
     console.error('Unhandled API error:', err);

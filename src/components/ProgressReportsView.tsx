@@ -756,6 +756,11 @@ export const ProgressReportsScreen: React.FC<ProgressReportsViewProps> = ({
                                 <div className="text-[11px] text-slate-400">
                                   {row.workId}
                                 </div>
+                                {row.holidayNames && row.holidayNames.length > 0 && (
+                                  <div className="font-sans text-[10px] font-semibold text-sky-700">
+                                    Holiday: {row.holidayNames.join(', ')}
+                                  </div>
+                                )}
                               </td>
                             );
                           case 'project':
@@ -791,6 +796,13 @@ export const ProgressReportsScreen: React.FC<ProgressReportsViewProps> = ({
                                 {row.historicalCorrectionReason && (
                                   <div className="mt-1 text-[11px] text-amber-800">
                                     Correction: {row.historicalCorrectionReason}
+                                  </div>
+                                )}
+                                {row.isHolidayException && (
+                                  <div className="mt-1 text-[11px] text-sky-800">
+                                    Holiday Exception:{' '}
+                                    {row.holidayExceptionReason ||
+                                      'Authorized Admin exception'}
                                   </div>
                                 )}
                               </td>

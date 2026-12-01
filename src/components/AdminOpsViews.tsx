@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
+  Copy,
   Database,
   Edit3,
   ExternalLink,
@@ -27,14 +28,19 @@ import {
   type WorkEntry,
 } from '../types';
 import {
+  ApiError,
   apiRequest,
+  cloneSprint,
+  createIdempotencyKey,
   formatUtcInTimezone,
   getEntryFieldsFromBootstrap,
+  getWorkingWeekBounds,
   isHttpUrl,
   pauseSprint,
   resumeSprint,
   runSprintMigrationReport,
   runSprintScheduler,
+  suggestSprintSchedule,
   type BootstrapPayload,
 } from '../lib/api';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -899,6 +905,7 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
             fieldValues,
             relatedWorkId: relatedWorkId || undefined,
             historicalCorrectionReason: extra?.historicalCorrectionReason,
+            holidayExceptionReason: extra?.holidayExceptionReason,
           }),
         });
         onToast('success', `Updated work entry ${editingEntry.workId}.`);
@@ -912,6 +919,8 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
             relatedWorkId: relatedWorkId || undefined,
             targetUserId: extra?.targetUserId,
             historicalCorrectionReason: extra?.historicalCorrectionReason,
+            holidayExceptionReason: extra?.holidayExceptionReason,
+            idempotencyKey: extra?.idempotencyKey,
           }),
         });
         onToast(
@@ -923,7 +932,9 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
             : 'Logged work entry for yourself.'
         );
       }
-      setShowWorkForm(false);
+      if (!extra?.addAnother) {
+        setShowWorkForm(false);
+      }
       setEditingEntry(null);
       await onRefresh();
     } catch (err) {
@@ -931,6 +942,7 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
         err instanceof Error ? err.message : 'Failed to save work entry';
       setFormError(msg);
       onToast('error', msg);
+      throw err;
     } finally {
       setFormBusy(false);
     }
@@ -1196,6 +1208,12 @@ export const AdminTeamWorkScreen: React.FC<AdminViewProps> = ({
                         {entry.historicalCorrectionReason && (
                           <div className="text-[11px] text-amber-800">
                             Historical correction: {entry.historicalCorrectionReason}
+                          </div>
+                        )}
+                        {entry.isHolidayException && (
+                          <div className="text-[11px] text-sky-800">
+                            Holiday exception:{' '}
+                            {entry.holidayExceptionReason || 'Authorized exception'}
                           </div>
                         )}
                         <div className="space-y-0.5 text-xs text-slate-600">
@@ -1475,15 +1493,28 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
   const [showSprintForm, setShowSprintForm] = useState(false);
   const [editingSprint, setEditingSprint] =
     useState<SprintOverviewSummary | null>(null);
+  const [cloningSprint, setCloningSprint] =
+    useState<SprintOverviewSummary | null>(null);
 
   const [sprintProjectId, setSprintProjectId] = useState(
     activeProjectId || manageableProjects[0]?.projectId || ''
   );
   const [name, setName] = useState('');
+  const [sprintNumber, setSprintNumber] = useState<number | undefined>(undefined);
+  const [financialYear, setFinancialYear] = useState('');
   const [objective, setObjective] = useState('');
   const [startDate, setStartDate] = useState(data.todayInTz);
   const [endDate, setEndDate] = useState(data.todayInTz);
   const [status, setStatus] = useState<SprintStatus>('Scheduled');
+
+  const manualNameEditedRef = useRef(false);
+  const manualEndDateEditedRef = useRef(false);
+  const sprintSaveInFlightRef = useRef(false);
+  const [sprintIdempotencyKey, setSprintIdempotencyKey] = useState<string>(() =>
+    createIdempotencyKey()
+  );
+  const [duplicateConflict, setDuplicateConflict] =
+    useState<SprintOverviewSummary | null>(null);
 
   const [pauseTarget, setPauseTarget] = useState<SprintOverviewSummary | null>(
     null
@@ -1495,6 +1526,7 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const isSuperAdmin = data.currentUser.role === 'SUPER_ADMIN';
+  const sprintConfig = data.systemSettings.sprintConfig;
 
   const selectedSprint =
     visibleSprints.find((s) => s.sprintId === selectedSprintId) ||
@@ -1516,6 +1548,30 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
     );
   }, [data.workEntries, selectedSprint]);
 
+  const applyScheduleSuggestion = (
+    projId: string,
+    source?: SprintOverviewSummary | null,
+    forceAll = true
+  ) => {
+    const suggested = suggestSprintSchedule({
+      sprints: data.sprints,
+      projectId: projId,
+      todayStr: data.todayInTz,
+      config: sprintConfig,
+      sourceSprint: source || undefined,
+    });
+    if (forceAll || !manualNameEditedRef.current) {
+      setName(suggested.name);
+      setSprintNumber(suggested.sprintNumber);
+      setFinancialYear(suggested.financialYear);
+    }
+    if (forceAll || !manualEndDateEditedRef.current) {
+      setStartDate(suggested.startDate);
+      setEndDate(suggested.endDate);
+      setStatus(suggested.status);
+    }
+  };
+
   const openCreateForm = () => {
     const defaultProj =
       (projectFilter &&
@@ -1524,32 +1580,57 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
       manageableProjects[0]?.projectId ||
       '';
     setEditingSprint(null);
+    setCloningSprint(null);
     setSprintProjectId(defaultProj);
-    setName('');
     setObjective('');
-    setStartDate(data.todayInTz);
-    setEndDate(data.todayInTz);
-    setStatus('Scheduled');
+    manualNameEditedRef.current = false;
+    manualEndDateEditedRef.current = false;
+    applyScheduleSuggestion(defaultProj, null, true);
+    setSprintIdempotencyKey(createIdempotencyKey());
+    setDuplicateConflict(null);
+    setShowSprintForm(true);
+    setError(null);
+  };
+
+  const openCloneForm = (source: SprintOverviewSummary) => {
+    setEditingSprint(null);
+    setCloningSprint(source);
+    setSprintProjectId(source.projectId);
+    setObjective(source.objective || '');
+    manualNameEditedRef.current = false;
+    manualEndDateEditedRef.current = false;
+    applyScheduleSuggestion(source.projectId, source, true);
+    setSprintIdempotencyKey(createIdempotencyKey());
+    setDuplicateConflict(null);
     setShowSprintForm(true);
     setError(null);
   };
 
   const openEditForm = (s: SprintOverviewSummary) => {
     setEditingSprint(s);
+    setCloningSprint(null);
     setSprintProjectId(s.projectId);
     setName(s.name);
+    setSprintNumber(s.sprintNumber);
+    setFinancialYear(s.financialYear || '');
     setObjective(s.objective);
     setStartDate(s.startDate);
     setEndDate(s.endDate);
     setStatus(s.status);
+    manualNameEditedRef.current = true;
+    manualEndDateEditedRef.current = true;
+    setDuplicateConflict(null);
     setShowSprintForm(true);
     setError(null);
   };
 
   const handleSaveSprint = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (sprintSaveInFlightRef.current || busy) return;
+    sprintSaveInFlightRef.current = true;
     setBusy(true);
     setError(null);
+    setDuplicateConflict(null);
     try {
       if (editingSprint) {
         await apiRequest(`/api/sprints/${editingSprint.sprintId}`, {
@@ -1563,6 +1644,25 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
           }),
         });
         onToast('success', `Sprint "${name}" updated.`);
+      } else if (cloningSprint) {
+        const cloneStatus: 'Scheduled' | 'Active' =
+          status === 'Active' ? 'Active' : 'Scheduled';
+        const cloned = await cloneSprint(cloningSprint.sprintId, {
+          projectId: sprintProjectId,
+          name,
+          sprintNumber,
+          financialYear: financialYear || undefined,
+          startDate,
+          endDate,
+          objective,
+          status: cloneStatus,
+          idempotencyKey: sprintIdempotencyKey,
+        });
+        setSelectedSprintId(cloned.sprintId);
+        onToast(
+          'success',
+          `Cloned "${cloningSprint.name}" into new sprint "${cloned.name}".`
+        );
       } else {
         if (!sprintProjectId) {
           throw new Error('Select a project before creating a sprint.');
@@ -1572,23 +1672,32 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
           body: JSON.stringify({
             projectId: sprintProjectId,
             name,
+            sprintNumber,
+            financialYear: financialYear || undefined,
             objective,
             startDate,
             endDate,
             status,
+            idempotencyKey: sprintIdempotencyKey,
           }),
         });
         setSelectedSprintId(created.sprintId);
-        onToast('success', `Sprint "${name}" created.`);
+        onToast('success', `Sprint "${created.name}" created.`);
       }
+      setSprintIdempotencyKey(createIdempotencyKey());
       setShowSprintForm(false);
       setEditingSprint(null);
+      setCloningSprint(null);
       await onRefresh();
     } catch (err) {
+      if (err instanceof ApiError && err.existingSprint) {
+        setDuplicateConflict(err.existingSprint);
+      }
       const msg = err instanceof Error ? err.message : 'Failed to save sprint';
       setError(msg);
       onToast('error', msg);
     } finally {
+      sprintSaveInFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -1738,20 +1847,63 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
           onSubmit={handleSaveSprint}
           className="rounded-xl border border-slate-300 bg-white p-6 shadow-sm space-y-4"
         >
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-base font-semibold text-slate-900">
-              {editingSprint
-                ? `Edit Sprint (${editingSprint.sprintId})`
-                : 'New Project Sprint'}
-            </h2>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900">
+                {editingSprint
+                  ? `Edit Sprint (${editingSprint.sprintId})`
+                  : cloningSprint
+                  ? `Clone Sprint from "${cloningSprint.name}"`
+                  : 'Create Project Sprint'}
+              </h2>
+              {cloningSprint ? (
+                <p className="mt-1 text-xs text-slate-600">
+                  Creates a brand-new sprint carrying over only project &amp; objective with fresh Mon–Fri dates. Work entries, submissions, and logs from &ldquo;{cloningSprint.name}&rdquo; will not be copied.
+                </p>
+              ) : !editingSprint ? (
+                <p className="mt-1 text-xs text-slate-500">
+                  Pre-filled with the next available Monday–Friday working week and sprint sequence.
+                </p>
+              ) : null}
+            </div>
             <button
               type="button"
-              onClick={() => setShowSprintForm(false)}
+              onClick={() => {
+                setShowSprintForm(false);
+                setCloningSprint(null);
+                setDuplicateConflict(null);
+              }}
               className="rounded p-1 text-slate-400 hover:bg-slate-100"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
+
+          {duplicateConflict && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              <div>
+                <span className="font-semibold">Duplicate sprint detected: </span>
+                <span>
+                  {duplicateConflict.name} ({duplicateConflict.startDate} to{' '}
+                  {duplicateConflict.endDate} · {duplicateConflict.status}) already exists in this project.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setProjectFilter('');
+                  setSelectedSprintId(duplicateConflict.sprintId);
+                  setShowSprintForm(false);
+                  setCloningSprint(null);
+                  setDuplicateConflict(null);
+                  setError(null);
+                }}
+                className="rounded-md border border-amber-400 bg-white px-3 py-1.5 font-semibold text-amber-950 hover:bg-amber-100 whitespace-nowrap"
+              >
+                Open Existing Sprint
+              </button>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
@@ -1762,7 +1914,14 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                 required
                 disabled={!!editingSprint}
                 value={sprintProjectId}
-                onChange={(e) => setSprintProjectId(e.target.value)}
+                onChange={(e) => {
+                  const nextProj = e.target.value;
+                  setSprintProjectId(nextProj);
+                  setDuplicateConflict(null);
+                  if (!editingSprint && nextProj) {
+                    applyScheduleSuggestion(nextProj, cloningSprint, false);
+                  }
+                }}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100"
               >
                 <option value="">Select project...</option>
@@ -1783,8 +1942,11 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                 required
                 minLength={3}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="e.g., Sprint 24 — API Hardening"
+                onChange={(e) => {
+                  manualNameEditedRef.current = true;
+                  setName(e.target.value);
+                }}
+                placeholder="e.g., Sprint 24 (FY 27)"
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
@@ -1798,7 +1960,10 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                 onChange={(e) => setStatus(e.target.value as SprintStatus)}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
               >
-                {SPRINT_STATUSES.map((st) => (
+                {(cloningSprint
+                  ? (['Scheduled', 'Active'] as SprintStatus[])
+                  : SPRINT_STATUSES
+                ).map((st) => (
                   <option key={st} value={st}>
                     {st}
                   </option>
@@ -1808,41 +1973,97 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
 
             <div>
               <label className="block text-xs font-medium text-slate-700">
-                Start Date *
+                Start Date (Monday) *
               </label>
               <input
                 type="date"
                 required
                 value={startDate}
-                onChange={(e) => setStartDate(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setStartDate(val);
+                  if (!editingSprint && val) {
+                    const bounds = getWorkingWeekBounds(val);
+                    if (!manualEndDateEditedRef.current) {
+                      setEndDate(bounds.endDate);
+                    }
+                    if (!cloningSprint) {
+                      setStatus(
+                        bounds.startDate <= data.todayInTz &&
+                          bounds.endDate >= data.todayInTz
+                          ? 'Active'
+                          : bounds.endDate < data.todayInTz
+                          ? 'Closed'
+                          : 'Scheduled'
+                      );
+                    } else {
+                      setStatus(
+                        bounds.startDate <= data.todayInTz &&
+                          bounds.endDate >= data.todayInTz
+                          ? 'Active'
+                          : 'Scheduled'
+                      );
+                    }
+                  }
+                }}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
               />
             </div>
 
             <div>
               <label className="block text-xs font-medium text-slate-700">
-                End Date *
+                End Date (Friday) *
               </label>
               <input
                 type="date"
                 required
                 value={endDate}
-                onChange={(e) => setEndDate(e.target.value)}
+                onChange={(e) => {
+                  manualEndDateEditedRef.current = true;
+                  setEndDate(e.target.value);
+                }}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm"
               />
             </div>
 
+            <div>
+              <label className="block text-xs font-medium text-slate-700">
+                Sprint Number &amp; FY
+              </label>
+              <div className="mt-1 flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  aria-label="Sprint number"
+                  value={sprintNumber ?? ''}
+                  onChange={(e) =>
+                    setSprintNumber(
+                      e.target.value ? Number(e.target.value) : undefined
+                    )
+                  }
+                  placeholder="#"
+                  className="w-20 rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-sm"
+                />
+                <input
+                  type="text"
+                  aria-label="Financial year"
+                  value={financialYear}
+                  onChange={(e) => setFinancialYear(e.target.value)}
+                  placeholder="FY 27"
+                  className="w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-sm"
+                />
+              </div>
+            </div>
+
             <div className="sm:col-span-3">
               <label className="block text-xs font-medium text-slate-700">
-                Sprint Objective *
+                Sprint Objective (Optional)
               </label>
               <textarea
                 rows={2}
-                required
-                minLength={3}
                 value={objective}
                 onChange={(e) => setObjective(e.target.value)}
-                placeholder="Key delivery objective for this sprint..."
+                placeholder="Brief goal or focus area for this sprint (optional)..."
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
@@ -1851,7 +2072,11 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setShowSprintForm(false)}
+              onClick={() => {
+                setShowSprintForm(false);
+                setCloningSprint(null);
+                setDuplicateConflict(null);
+              }}
               className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               Cancel
@@ -1861,7 +2086,13 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
               disabled={busy}
               className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
             >
-              {busy ? 'Saving...' : editingSprint ? 'Update Sprint' : 'Save Sprint'}
+              {busy
+                ? 'Saving...'
+                : editingSprint
+                ? 'Update Sprint'
+                : cloningSprint
+                ? 'Create Cloned Sprint'
+                : 'Save Sprint'}
             </button>
           </div>
         </form>
@@ -1880,6 +2111,7 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
           ) : (
             visibleSprints.map((sp) => {
               const isSelected = selectedSprint?.sprintId === sp.sprintId;
+              const canManageProj = projectMap.get(sp.projectId)?.canManage;
               return (
                 <div
                   key={sp.sprintId}
@@ -1897,7 +2129,23 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                         {sp.name}
                       </span>
                     </div>
-                    <StatusText status={sp.status} />
+                    <div className="flex items-center gap-2">
+                      <StatusText status={sp.status} />
+                      {canManageProj && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openCloneForm(sp);
+                          }}
+                          title={`Clone ${sp.name}`}
+                          aria-label={`Clone ${sp.name}`}
+                          className="rounded p-1 text-slate-400 hover:bg-white hover:text-blue-700"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="flex items-center justify-between text-xs text-slate-500">
                     <span className="font-mono tabular-nums">
@@ -2000,8 +2248,16 @@ export const AdminSprintOverviewScreen: React.FC<AdminViewProps> = ({
                       )}
                       <button
                         type="button"
+                        onClick={() => openCloneForm(selectedSprint)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 whitespace-nowrap"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Clone Sprint</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => openEditForm(selectedSprint)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                         <span>Edit Sprint</span>

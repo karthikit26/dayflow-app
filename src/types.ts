@@ -284,6 +284,8 @@ export interface WorkEntry {
   createdByRole: UserRole | 'SYSTEM';
   isAdminAttributed?: boolean;
   historicalCorrectionReason?: string;
+  isHolidayException?: boolean;
+  holidayExceptionReason?: string;
   createdAt: string; // UTC ISO
   updatedAt: string; // UTC ISO
 }

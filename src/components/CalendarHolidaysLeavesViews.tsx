@@ -963,17 +963,32 @@ export const CalendarHolidaysLeavesScreen: React.FC<CalendarHolidaysLeavesProps>
                     {calendarData.dates.map((d) => {
                       const hdr = formatDayColumnHeader(d);
                       const isToday = d === data.todayInTz;
+                      const dayHols =
+                        calendarData.holidaysInRange.find((h) => h.date === d)
+                          ?.holidays || [];
                       return (
                         <th
                           key={d}
                           className={`min-w-[104px] px-2.5 py-2.5 text-center font-medium ${
-                            isToday ? 'bg-blue-50/70 text-blue-900' : ''
+                            dayHols.length > 0
+                              ? 'bg-sky-50/80 text-sky-950'
+                              : isToday
+                              ? 'bg-blue-50/70 text-blue-900'
+                              : ''
                           }`}
                         >
                           <div>{hdr.weekday}</div>
                           <div className="font-mono text-[11px] text-slate-500 tabular-nums">
                             {calMode === 'week' ? d : `${hdr.day} ${hdr.month}`}
                           </div>
+                          {dayHols.length > 0 && (
+                            <div
+                              title={dayHols.map((h) => h.name).join(', ')}
+                              className="mt-0.5 truncate max-w-[115px] mx-auto text-[10px] font-semibold text-sky-700"
+                            >
+                              Holiday · {dayHols[0].name}
+                            </div>
+                          )}
                         </th>
                       );
                     })}
@@ -993,12 +1008,16 @@ export const CalendarHolidaysLeavesScreen: React.FC<CalendarHolidaysLeavesProps>
                         let cellText = '—';
                         if (day.classification === 'work_recorded') {
                           cellBg = 'bg-emerald-50/80 text-emerald-900 font-medium';
-                          cellText =
+                          const countLabel =
                             day.workEntryCount > 0
                               ? `${day.workEntryCount} ${
                                   day.workEntryCount === 1 ? 'entry' : 'entries'
                                 }`
                               : 'Work Recorded';
+                          cellText =
+                            day.holidays.length > 0
+                              ? `${countLabel} · Hol`
+                              : countLabel;
                         } else if (day.classification === 'holiday') {
                           cellBg = 'bg-sky-50 text-sky-900 font-medium';
                           cellText = day.holidays[0]?.name || 'Holiday';
@@ -1019,7 +1038,11 @@ export const CalendarHolidaysLeavesScreen: React.FC<CalendarHolidaysLeavesProps>
                         return (
                           <td
                             key={day.date}
-                            title={`${member.name} · ${day.date}: ${day.label}`}
+                            title={`${member.name} · ${day.date}: ${day.label}${
+                              day.holidays.length > 0
+                                ? ` (Holiday: ${day.holidays.map((h) => h.name).join(', ')})`
+                                : ''
+                            }`}
                             className={`border-l border-slate-100 px-2 py-2.5 text-center ${cellBg}`}
                           >
                             <span className="block truncate max-w-[115px] mx-auto">
